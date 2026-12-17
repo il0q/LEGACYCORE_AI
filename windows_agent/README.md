@@ -87,11 +87,63 @@ there is no success-shaped fallback. Duplicate alerts are suppressed for up
 to 10 minutes with a bounded 4096-entry cache, and suppression/eviction counts
 are included in status records.
 
+## Local event log, status, and reports
+
+`detect` can additionally write a local JSON Lines event log when given an
+explicit, new file path:
+
+```powershell
+cargo run --manifest-path windows_agent/Cargo.toml -- detect --watch-dir C:\Data --event-log C:\AgentLogs\session-001.jsonl
+```
+
+The log uses schema version 1 and contains sequenced source events, alerts,
+source-health statuses, and a session-end marker. Alert records reference the
+corresponding source-event sequence. The log records file metadata and hashes,
+not file contents or process command lines. Process details are limited to
+the inventory fields already exposed by Phase 1. No log path is selected
+implicitly: the parent directory must exist and the target must not already
+exist. Each run creates a new file; logs are not appended, overwritten,
+rotated, or deleted automatically. On Unix the file is created with mode
+`0600`; on Windows it inherits the selected directory's ACL.
+
+The hard limit is 256 MiB per log and 1 MiB per record. If the limit is reached
+or a write fails, `detect` emits an `event_log: degraded` status to standard
+output and exits nonzero; monitoring stops. No events are silently discarded
+to continue the run. The missing successful session-end marker causes later
+reports to treat the session as incomplete.
+
+Read one or more logs without changing them:
+
+```powershell
+cargo run --manifest-path windows_agent/Cargo.toml -- status --event-log C:\AgentLogs\session-001.jsonl
+cargo run --manifest-path windows_agent/Cargo.toml -- report --event-log C:\AgentLogs\session-001.jsonl --output C:\AgentLogs\report-001.json
+```
+
+`status` prints the last recorded agent coverage and exits nonzero for degraded
+or incomplete coverage. `report` emits a versioned JSON summary to standard
+output, or creates a new `--output` file without overwriting an existing file.
+It accepts up to 64 logs and 512 MiB of combined input; reports include alert
+counts, severity/rule totals, component status, loss indicators, and at most
+256 alert examples / 4 MiB of sample data. `alert_samples_omitted` reports
+omitted examples; the source logs remain the detailed record. Malformed,
+truncated, out-of-sequence, or
+unsupported-version logs are rejected rather than summarized as clean.
+Statuses older than two minutes for a component still marked `monitoring` are
+reported as stale. A `limited` status means a source such as process inventory
+was unsupported; it is not a claim that the system is safe.
+
+These commands summarize the most recently recorded agent observations; they
+do not query a background service, Windows Defender, Windows Firewall, or
+other uncollected telemetry. Keep logs and reports in a user-selected private
+location. The existing repository `reports/` directory belongs to the legacy
+verification workflow and is not used as a default destination.
+
 Detection and FIM are read-only and local. They do not delete, modify,
 quarantine, block, or terminate anything; they do not change Windows settings
 or disable/replace Windows Defender or Windows Firewall. No data is sent over
 the network. The default process inventory is still a single snapshot, not
-continuous process monitoring.
+continuous process monitoring. Phase 4 provides evidence and review records
+only; it does not execute response actions.
 
 ## Safety and Windows limitations
 

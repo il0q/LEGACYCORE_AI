@@ -2,7 +2,9 @@ use std::error::Error;
 use std::fmt;
 
 pub mod detection;
+pub mod event_log;
 pub mod fim;
+pub mod report;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProcessInfo {
