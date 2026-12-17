@@ -87,6 +87,117 @@ there is no success-shaped fallback. Duplicate alerts are suppressed for up
 to 10 minutes with a bounded 4096-entry cache, and suppression/eviction counts
 are included in status records.
 
+## Local intelligence analysis
+
+The `intelligence` command reads existing Phase 4 schema-version-1 JSON Lines
+event logs without modifying them. It validates each record through the
+existing `EventLogReader` (schema, sequence, payload, and alert source
+references), normalizes only the recorded FIM changes, source statuses, and
+alerts, and emits a separately versioned local JSON report:
+
+```powershell
+cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C:\AgentLogs\session-001.jsonl
+cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C:\AgentLogs\session-001.jsonl --output C:\AgentLogs\intelligence-001.json
+cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C:\AgentLogs\session-001.jsonl --event-log C:\AgentLogs\session-002.jsonl
+```
+
+The command accepts up to 64 logs (512 MiB combined) and writes at most 16 MiB
+of JSON. `--output` creates a new file and never overwrites an existing file.
+Malformed, unsupported-version, truncated, or out-of-sequence logs fail with
+an error. A structurally valid but incomplete session is analyzed with
+degraded coverage and an explicit limitation; it is not treated as clean.
+The report uses schema version 1 and includes per-session coverage, confidence,
+behavior findings, correlations, evidence-linked alerts, data-loss indicators,
+and bounded samples of legacy alert references. Session IDs are stable
+SHA-256-derived local identifiers over normalized log records; file-system
+paths are not included.
+
+The engine is divided into normalized event/evidence models, a conservative
+correlation engine, a bounded deterministic behavior analyzer, risk and
+confidence assessments, and an alert/report pipeline. Analysis uses only
+existing log data; it adds no Windows source and makes no network connections.
+It does not collect file contents, credentials, or command lines, and does
+not modify FIM, detection rules, or the event-log schema.
+
+The behavior analyzer uses 60-second windows based on FIM observation
+timestamps, accepts events up to 5 seconds out of timestamp order, and requires
+eight complete, non-empty FIM windows before a burst can be classified as an
+anomaly. Its temporary local baseline uses the median and median absolute
+deviation of previously observed active windows. Only windows containing
+analyzed file events are represented in the input, so elapsed idle time does
+not add zero-event baseline samples or advance warm-up. Without an explicit
+coverage interval, the analyzer cannot distinguish genuine inactivity from a
+period with no available events. Repeated-path activity is reported as an
+observed pattern, not automatically as suspicious. Anomaly results cite source
+event sequences and are only marked supported when FIM coverage is complete
+and no relevant event or path details were dropped.
+
+Risk is a 0–100 deterministic score: `info` (0–9), `low` (10–29), `medium`
+(30–54), `high` (55–79), and `critical` (80–100). Repeated-path activity alone
+scores informational. A burst needs a warmed-up baseline, multiple distinct
+paths, and repeated anomalous windows before it can reach high or critical
+levels. Every generated alert includes its score, rule IDs, explanation,
+confidence, coverage, evidence references, correlation strengths, event
+count, repeat count, and data limitations. Findings of the same rule are
+aggregated into one deterministic alert per session; the repeat count records
+the number of contributing windows. This deduplicates within one analysis, not
+across separate reports or runs.
+
+Confidence is distinct from risk: it describes the strength of the cited
+evidence. Overall confidence is unknown when there are no behavior alerts,
+and otherwise reflects the least confident generated alert. Coverage is also
+separate: unsupported process inventory is `not_collected`, snapshot-only
+inventory is `limited`, missing source status is `unknown`, and incomplete
+logs, reported losses, late-event rejection, or bounded-output truncation
+degrade coverage. Missing events never reduce the risk score or prove
+inactivity. Since the process inventory is a startup snapshot and FIM events
+contain no PID, process-to-file attribution is not available.
+
+Correlation strengths are deliberately constrained. A `direct` correlation
+is produced only when the source alert record contains an explicit validated
+reference to an earlier source record. A `temporal` correlation means only
+that two observations fall within a configured time window. A `contextual`
+correlation means only that they share a recorded path, hash, or process
+attribute within the same session. None of these alone claims that a process
+created or changed a file. PID reuse cannot be resolved from the current
+snapshot because process-start timestamps are not recorded; PID-only identity
+is therefore not used to link activity.
+
+The default analyzer and pipeline limits are:
+
+| Limit | Default | Configurable maximum |
+| --- | ---: | ---: |
+| Input events per session | 10,000 | 10,000 |
+| Baseline windows retained | 64 | 1,024 (and at least the warm-up count) |
+| Warm-up active windows | 8 | 128 |
+| Unique paths per window | 1,024 | No more than the configured event limit |
+| UTF-8 bytes in retained path keys | 16 MiB | 64 MiB |
+| UTF-8 bytes per path | 32 KiB | 64 KiB |
+| Evidence references per evidence list | 32 | 32 |
+| Event-time window | 60 seconds | 24 hours |
+| Allowed event lateness | 5 seconds | No more than the configured window |
+| Correlations per session | 10,000 | 10,000 |
+| Retained correlation context-key bytes | 16 MiB | 16 MiB |
+| Records per input log | 100,000 | 100,000 |
+| Input logs per run | 64 | 64 |
+| Combined input logs | 512 MiB | 512 MiB |
+| Serialized intelligence report | 16 MiB | 16 MiB |
+
+These are count and path-key payload limits, not a total-process-memory byte
+budget. The retained-path byte limit counts the UTF-8 payload of each unique
+path key stored in the per-window maps. It does not include allocator capacity,
+map nodes, path counters and their event references, other evidence samples,
+input events, or result buffers. Unique-path and event-count limits bound
+several of those structures, but do not provide an exact total-memory ceiling.
+Late events beyond the configured allowance are excluded and degrade analysis
+coverage. The baseline is discarded after each analysis call. Process
+snapshots are not used to attribute file changes; timestamps and repeated
+paths do not establish which process changed a file. The analyzer stores no
+file contents, credentials, or command lines and adds no telemetry source.
+Correlations are scoped to one session. The legacy event-log reader validates
+source references before the Intelligence pipeline uses them; older records
+are not assumed to contain fields they did not record.
+
 ## Local event log, status, and reports
 
 `detect` can additionally write a local JSON Lines event log when given an
@@ -117,11 +228,16 @@ Read one or more logs without changing them:
 ```powershell
 cargo run --manifest-path windows_agent/Cargo.toml -- status --event-log C:\AgentLogs\session-001.jsonl
 cargo run --manifest-path windows_agent/Cargo.toml -- report --event-log C:\AgentLogs\session-001.jsonl --output C:\AgentLogs\report-001.json
+cargo run --manifest-path windows_agent/Cargo.toml -- report --event-log C:\AgentLogs\session-001.jsonl --intelligence
 ```
 
 `status` prints the last recorded agent coverage and exits nonzero for degraded
 or incomplete coverage. `report` emits a versioned JSON summary to standard
 output, or creates a new `--output` file without overwriting an existing file.
+Add `--intelligence` to `report` to produce a versioned wrapper containing the
+unchanged Phase 4 report under `report` and the separate Intelligence report
+under `intelligence`. Without the flag, the legacy report JSON shape is
+unchanged.
 It accepts up to 64 logs and 512 MiB of combined input; reports include alert
 counts, severity/rule totals, component status, loss indicators, and at most
 256 alert examples / 4 MiB of sample data. `alert_samples_omitted` reports
@@ -138,12 +254,12 @@ other uncollected telemetry. Keep logs and reports in a user-selected private
 location. The existing repository `reports/` directory belongs to the legacy
 verification workflow and is not used as a default destination.
 
-Detection and FIM are read-only and local. They do not delete, modify,
-quarantine, block, or terminate anything; they do not change Windows settings
-or disable/replace Windows Defender or Windows Firewall. No data is sent over
-the network. The default process inventory is still a single snapshot, not
-continuous process monitoring. Phase 4 provides evidence and review records
-only; it does not execute response actions.
+Detection, FIM, reports, and intelligence analysis are read-only and local.
+They do not delete, modify, quarantine, block, or terminate anything; they do
+not change Windows settings or disable/replace Windows Defender or Windows
+Firewall. No data is sent over the network. The default process inventory is
+still a single snapshot, not continuous process monitoring. Phase 4 provides
+evidence and review records only; it does not execute response actions.
 
 ## Safety and Windows limitations
 
@@ -171,6 +287,10 @@ only; it does not execute response actions.
   claiming support.
 
 ## Development and tests
+
+The crate requires Rust 1.95 or newer. This minimum is required by the
+`AtomicU64::try_update` API used by FIM and covers the standard-library APIs
+and locked dependencies used by the crate.
 
 Run the portable unit tests and build on Linux/Codespaces or Windows:
 

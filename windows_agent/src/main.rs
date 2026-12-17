@@ -12,6 +12,7 @@ use legacycore_windows_agent::detection::{
 };
 use legacycore_windows_agent::event_log::{EventLogError, EventLogWriter};
 use legacycore_windows_agent::fim::{watch_directories, FimError, FimWatcher, QueueOverflow};
+use legacycore_windows_agent::intelligence::pipeline::analyze_event_logs;
 use legacycore_windows_agent::report::build_report;
 use legacycore_windows_agent::{inventory_processes, InventoryError};
 
@@ -37,6 +38,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some(command) if command == OsStr::new("report") => {
             run_report(&args[1..])?;
+        }
+        Some(command) if command == OsStr::new("intelligence") => {
+            run_intelligence(&args[1..])?;
         }
         Some(command) => {
             return Err(io::Error::new(
@@ -430,9 +434,14 @@ fn write_log_failure_status<W: Write>(
 struct ReadLogsArgs {
     event_logs: Vec<PathBuf>,
     output_path: Option<PathBuf>,
+    include_intelligence: bool,
 }
 
-fn parse_read_logs_args(args: &[OsString], allow_output: bool) -> Result<ReadLogsArgs, io::Error> {
+fn parse_read_logs_args(
+    args: &[OsString],
+    allow_output: bool,
+    allow_intelligence: bool,
+) -> Result<ReadLogsArgs, io::Error> {
     let mut parsed = ReadLogsArgs::default();
     let mut args = args.iter();
     while let Some(argument) = args.next() {
@@ -454,6 +463,14 @@ fn parse_read_logs_args(args: &[OsString], allow_output: bool) -> Result<ReadLog
                     "--output requires a new file path",
                 )
             })?));
+        } else if argument == OsStr::new("--intelligence") && allow_intelligence {
+            if parsed.include_intelligence {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--intelligence may be specified only once",
+                ));
+            }
+            parsed.include_intelligence = true;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -471,7 +488,7 @@ fn parse_read_logs_args(args: &[OsString], allow_output: bool) -> Result<ReadLog
 }
 
 fn run_status(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let args = parse_read_logs_args(args, false)?;
+    let args = parse_read_logs_args(args, false, false)?;
     let report = build_report(&args.event_logs)?;
     let coverage_state = report.coverage_state.clone();
     let status = serde_json::json!({
@@ -494,14 +511,59 @@ fn run_status(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let args = parse_read_logs_args(args, true)?;
+    let args = parse_read_logs_args(args, true, true)?;
     let report = build_report(&args.event_logs)?;
-    let mut encoded = serde_json::to_vec(&report)?;
+    let mut encoded = if args.include_intelligence {
+        let intelligence = analyze_event_logs(&args.event_logs)?;
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "report": report,
+            "intelligence": intelligence
+        }))?
+    } else {
+        serde_json::to_vec(&report)?
+    };
     const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
     if encoded.len() > MAX_REPORT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "serialized report exceeds the 16 MiB output limit",
+        )
+        .into());
+    }
+    encoded.push(b'\n');
+    match args.output_path {
+        Some(path) => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut output = options.open(path)?;
+            output.write_all(&encoded)?;
+            output.flush()?;
+        }
+        None => {
+            let stdout = io::stdout();
+            let mut output = stdout.lock();
+            output.write_all(&encoded)?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn run_intelligence(args: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let args = parse_read_logs_args(args, true, false)?;
+    let report = analyze_event_logs(&args.event_logs)?;
+    let mut encoded = serde_json::to_vec(&report)?;
+    const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
+    if encoded.len() > MAX_REPORT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serialized intelligence report exceeds the 16 MiB output limit",
         )
         .into());
     }
