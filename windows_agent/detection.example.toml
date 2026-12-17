@@ -1,0 +1,32 @@
+schema_version = 1
+
+[[rules]]
+id = "file.sha256.indicator"
+version = 1
+kind = "file_sha256_match"
+severity = "high"
+reason = "SHA-256 matches a locally configured indicator"
+event_types = ["created", "modified"]
+sha256 = ["0000000000000000000000000000000000000000000000000000000000000000"]
+
+[[rules]]
+id = "file.script.review"
+version = 1
+kind = "file_extension"
+severity = "low"
+reason = "Review this configured script extension in the watched directory"
+event_types = ["created", "modified"]
+extensions = [".ps1", ".vbs"]
+
+[[rules]]
+id = "process.name.review"
+version = 1
+kind = "process_name_match"
+severity = "low"
+reason = "A process name configured for review was present in the startup snapshot"
+process_names = ["example-tool.exe"]
+
+[[allowlists]]
+rule_id = "file.script.review"
+kind = "path_prefix"
+value = "C:/ProgramData/ApprovedTools"

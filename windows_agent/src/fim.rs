@@ -1,5 +1,5 @@
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde::Serialize;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -7,11 +7,17 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+const MAX_PATHS_PER_NOTIFICATION: usize = 256;
+const NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileEventType {
     Created,
@@ -28,14 +34,52 @@ pub struct FileIntegrityEvent {
     pub sha256: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanCause {
+    Notification,
+    PeriodicRescan,
+    OverflowReconciliation,
+}
+
+impl ScanCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notification => "notification_triggered_rescan",
+            Self::PeriodicRescan => "periodic_rescan",
+            Self::OverflowReconciliation => "overflow_reconciliation",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FimBatch {
+    pub cause: ScanCause,
+    pub events: Vec<FileIntegrityEvent>,
+    pub overflow: Option<QueueOverflow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueOverflow {
+    pub dropped_notifications: u64,
+    pub dropped_paths: u64,
+}
+
 #[derive(Debug)]
 pub enum FimError {
     NoWatchDirectories,
-    InvalidWatchDirectory { path: PathBuf, source: io::Error },
+    InvalidWatchDirectory {
+        path: PathBuf,
+        source: io::Error,
+    },
     NonUnicodePath(PathBuf),
     Io(io::Error),
     Walk(String),
     Watcher(String),
+    QueueOverflow(QueueOverflow),
+    OverflowReconciliation {
+        counts: QueueOverflow,
+        source: String,
+    },
     Serialization(serde_json::Error),
     Clock(SystemTimeError),
 }
@@ -59,6 +103,16 @@ impl fmt::Display for FimError {
             Self::Io(error) => write!(formatter, "file integrity monitoring I/O error: {error}"),
             Self::Walk(error) => write!(formatter, "file integrity scan failed: {error}"),
             Self::Watcher(error) => write!(formatter, "file watcher failed: {error}"),
+            Self::QueueOverflow(counts) => write!(
+                formatter,
+                "file watcher queue overflowed ({} notifications, {} paths dropped)",
+                counts.dropped_notifications, counts.dropped_paths
+            ),
+            Self::OverflowReconciliation { counts, source } => write!(
+                formatter,
+                "file watcher queue overflowed ({} notifications, {} paths dropped) and reconciliation failed: {source}",
+                counts.dropped_notifications, counts.dropped_paths
+            ),
             Self::Serialization(error) => {
                 write!(
                     formatter,
@@ -79,7 +133,9 @@ impl Error for FimError {
             Self::NoWatchDirectories
             | Self::NonUnicodePath(_)
             | Self::Walk(_)
-            | Self::Watcher(_) => None,
+            | Self::Watcher(_)
+            | Self::QueueOverflow(_)
+            | Self::OverflowReconciliation { .. } => None,
         }
     }
 }
@@ -141,41 +197,218 @@ impl FileIntegrityMonitor {
     }
 }
 
+#[derive(Debug, Default)]
+struct QueueHealth {
+    dropped_notifications: AtomicU64,
+    dropped_paths: AtomicU64,
+}
+
+impl QueueHealth {
+    fn record_drop(&self, path_count: usize) {
+        saturating_increment(&self.dropped_notifications, 1);
+        saturating_increment(&self.dropped_paths, path_count as u64);
+    }
+
+    fn counts(&self) -> QueueOverflow {
+        QueueOverflow {
+            dropped_notifications: self.dropped_notifications.load(Ordering::Relaxed),
+            dropped_paths: self.dropped_paths.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn saturating_increment(counter: &AtomicU64, amount: u64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(amount))
+    });
+}
+
+/// Owns the native watcher and a bounded stream of its notifications.
+pub struct FimWatcher {
+    _watcher: RecommendedWatcher,
+    receiver: Receiver<notify::Result<Event>>,
+    monitor: FileIntegrityMonitor,
+    queue_health: Arc<QueueHealth>,
+    next_rescan: Option<Instant>,
+    rescan_interval: Option<Duration>,
+    overflow_reported: bool,
+}
+
+impl FimWatcher {
+    /// Starts monitoring explicit roots and records a silent initial baseline.
+    pub fn new(
+        watch_dirs: &[PathBuf],
+        periodic_rescan: Option<Duration>,
+    ) -> Result<Self, FimError> {
+        let roots = canonicalize_roots(watch_dirs)?;
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let queue_health = Arc::new(QueueHealth::default());
+        let callback_health = Arc::clone(&queue_health);
+        let mut watcher = notify::recommended_watcher(move |result| {
+            send_notification(&sender, &callback_health, result);
+        })
+        .map_err(|error| FimError::Watcher(error.to_string()))?;
+
+        for root in &roots {
+            watcher
+                .watch(root, RecursiveMode::Recursive)
+                .map_err(|error| FimError::Watcher(error.to_string()))?;
+        }
+        let monitor = FileIntegrityMonitor::from_roots(roots)?;
+
+        Ok(Self {
+            _watcher: watcher,
+            receiver,
+            monitor,
+            queue_health,
+            next_rescan: periodic_rescan.map(|interval| Instant::now() + interval),
+            rescan_interval: periodic_rescan,
+            overflow_reported: false,
+        })
+    }
+
+    /// Waits briefly for notifications, an optional periodic reconciliation, or caller polling.
+    pub fn next_batch(&mut self, max_wait: Duration) -> Result<Option<FimBatch>, FimError> {
+        let overflow = self.queue_health.counts();
+        if !self.overflow_reported && overflow.dropped_notifications > 0 {
+            self.overflow_reported = true;
+            return self
+                .scan_batch(ScanCause::OverflowReconciliation, Some(overflow))
+                .map(Some);
+        }
+
+        let wait_started = Instant::now();
+        loop {
+            let now = Instant::now();
+            if self.next_rescan.is_some_and(|deadline| now >= deadline) {
+                let batch = self.scan_batch(ScanCause::PeriodicRescan, None)?;
+                self.schedule_next_rescan();
+                return Ok(Some(batch));
+            }
+
+            let mut wait = max_wait.saturating_sub(now.saturating_duration_since(wait_started));
+            if let Some(deadline) = self.next_rescan {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if wait.is_zero() {
+                return Ok(None);
+            }
+
+            match self.receiver.recv_timeout(wait) {
+                Ok(Ok(event)) => {
+                    let mut relevant = is_relevant_event(&event);
+                    let debounce_deadline = Instant::now() + NOTIFICATION_DEBOUNCE;
+                    while relevant && Instant::now() < debounce_deadline {
+                        let debounce_wait =
+                            debounce_deadline.saturating_duration_since(Instant::now());
+                        match self.receiver.recv_timeout(debounce_wait) {
+                            Ok(Ok(next)) => relevant |= is_relevant_event(&next),
+                            Ok(Err(error)) => {
+                                return Err(FimError::Watcher(error.to_string()));
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(FimError::Watcher(
+                                    "watch event channel closed".to_owned(),
+                                ));
+                            }
+                        }
+                        let counts = self.queue_health.counts();
+                        if counts.dropped_notifications > 0 {
+                            self.overflow_reported = true;
+                            return self
+                                .scan_batch(ScanCause::OverflowReconciliation, Some(counts))
+                                .map(Some);
+                        }
+                    }
+
+                    let counts = self.queue_health.counts();
+                    if counts.dropped_notifications > 0 && !self.overflow_reported {
+                        self.overflow_reported = true;
+                        return self
+                            .scan_batch(ScanCause::OverflowReconciliation, Some(counts))
+                            .map(Some);
+                    }
+                    if relevant {
+                        return self.scan_batch(ScanCause::Notification, None).map(Some);
+                    }
+                }
+                Ok(Err(error)) => return Err(FimError::Watcher(error.to_string())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now().saturating_duration_since(wait_started) >= max_wait {
+                        return Ok(None);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(FimError::Watcher("watch event channel closed".to_owned()));
+                }
+            }
+        }
+    }
+
+    fn scan_batch(
+        &mut self,
+        cause: ScanCause,
+        overflow: Option<QueueOverflow>,
+    ) -> Result<FimBatch, FimError> {
+        let events = self.monitor.scan_for_changes().map_err(|error| {
+            if let Some(counts) = overflow {
+                FimError::OverflowReconciliation {
+                    counts,
+                    source: error.to_string(),
+                }
+            } else {
+                error
+            }
+        })?;
+        Ok(FimBatch {
+            cause,
+            events,
+            overflow,
+        })
+    }
+
+    fn schedule_next_rescan(&mut self) {
+        self.next_rescan = self
+            .rescan_interval
+            .map(|interval| Instant::now() + interval);
+    }
+}
+
+fn send_notification(
+    sender: &SyncSender<notify::Result<Event>>,
+    health: &QueueHealth,
+    result: notify::Result<Event>,
+) {
+    let path_count = result.as_ref().map_or(0, |event| event.paths.len());
+    if path_count > MAX_PATHS_PER_NOTIFICATION {
+        health.record_drop(path_count);
+        return;
+    }
+    match sender.try_send(result) {
+        Ok(()) => {}
+        Err(TrySendError::Full(event)) | Err(TrySendError::Disconnected(event)) => {
+            let paths = event.as_ref().map_or(0, |event| event.paths.len());
+            health.record_drop(paths);
+        }
+    }
+}
+
 /// Watches only the configured roots recursively and writes JSON-lines events.
 ///
 /// Existing files form the initial baseline and are not reported as creations.
 pub fn watch_directories<W: Write>(watch_dirs: &[PathBuf], output: &mut W) -> Result<(), FimError> {
-    let (sender, receiver) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |result| {
-        let _ = sender.send(result);
-    })
-    .map_err(|error| FimError::Watcher(error.to_string()))?;
-
-    let roots = canonicalize_roots(watch_dirs)?;
-    for root in &roots {
-        watcher
-            .watch(root, RecursiveMode::Recursive)
-            .map_err(|error| FimError::Watcher(error.to_string()))?;
-    }
-    let mut monitor = FileIntegrityMonitor::from_roots(roots)?;
+    let mut watcher = FimWatcher::new(watch_dirs, None)?;
 
     loop {
-        let event = receiver
-            .recv()
-            .map_err(|error| FimError::Watcher(format!("watch event channel closed: {error}")))?;
-        let mut should_scan =
-            is_relevant_event(&event.map_err(|error| FimError::Watcher(error.to_string()))?);
-
-        while let Ok(next) = receiver.recv_timeout(Duration::from_millis(100)) {
-            should_scan |=
-                is_relevant_event(&next.map_err(|error| FimError::Watcher(error.to_string()))?);
-        }
-
-        if should_scan {
-            for change in monitor.scan_for_changes()? {
+        if let Some(batch) = watcher.next_batch(Duration::from_secs(86_400))? {
+            for change in batch.events {
                 serde_json::to_writer(&mut *output, &change).map_err(FimError::Serialization)?;
                 writeln!(output)?;
                 output.flush()?;
+            }
+            if let Some(counts) = batch.overflow {
+                return Err(FimError::QueueOverflow(counts));
             }
         }
     }
@@ -392,6 +625,66 @@ mod tests {
         let json = serde_json::to_value(event).unwrap();
         assert_eq!(json["event_type"], "deleted");
         assert!(json.get("sha256").is_none());
+    }
+
+    #[test]
+    fn bounded_notification_queue_counts_overflow_without_blocking() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let health = QueueHealth::default();
+        let event = || Ok(Event::new(EventKind::Any));
+
+        send_notification(&sender, &health, event());
+        send_notification(&sender, &health, event());
+
+        assert!(receiver.try_recv().is_ok());
+        assert_eq!(
+            health.counts(),
+            QueueOverflow {
+                dropped_notifications: 1,
+                dropped_paths: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_notifications_with_excessive_path_lists_and_counts_them() {
+        let (sender, _receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let health = QueueHealth::default();
+        let mut event = Event::new(EventKind::Any);
+        event.paths = (0..=MAX_PATHS_PER_NOTIFICATION)
+            .map(|index| PathBuf::from(format!("file-{index}")))
+            .collect();
+
+        send_notification(&sender, &health, Ok(event));
+
+        assert_eq!(
+            health.counts(),
+            QueueOverflow {
+                dropped_notifications: 1,
+                dropped_paths: (MAX_PATHS_PER_NOTIFICATION + 1) as u64,
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_reconciliation_failure_preserves_loss_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("watched");
+        fs::create_dir(&root).unwrap();
+        let mut watcher = FimWatcher::new(std::slice::from_ref(&root), None).unwrap();
+        fs::remove_dir(&root).unwrap();
+        watcher.queue_health.record_drop(3);
+
+        assert!(matches!(
+            watcher.next_batch(Duration::from_millis(1)),
+            Err(FimError::OverflowReconciliation {
+                counts: QueueOverflow {
+                    dropped_notifications: 1,
+                    dropped_paths: 3
+                },
+                ..
+            })
+        ));
     }
 
     #[cfg(unix)]

@@ -47,6 +47,52 @@ as individual events. Notification backends may coalesce rapid changes, and
 the current implementation does not guarantee detection of transient changes
 that begin and end before a rescan.
 
+## Local rule-based detection
+
+The `detect` command combines FIM changes with one point-in-time process
+inventory snapshot. It requires explicitly configured watch roots and emits
+local JSON Lines records to standard output:
+
+```powershell
+cargo run --manifest-path windows_agent/Cargo.toml -- detect --watch-dir C:\Data
+cargo run --manifest-path windows_agent/Cargo.toml -- detect --watch-dir C:\Data --rules windows_agent\detection.example.toml
+```
+
+Without `--rules`, the only built-in rule reports file changes at informational
+severity. It does not label files malicious based on creation or extension.
+Optional TOML rules support exact SHA-256 matches, configured file extensions,
+file event types, and process executable names from the startup snapshot.
+Rule and schema validation completes before monitoring starts; invalid or
+unsupported configuration is rejected as a whole. See
+`detection.example.toml` for the version-1 schema. Allowlist entries are scoped
+to one rule and one exact hash, process name, or existing path prefix beneath a
+configured watch root.
+
+Each alert includes its rule ID and version, configured severity and reason,
+UTC Unix-millisecond timestamp, and only the evidence available from its
+source. Process alerts explicitly identify `process_inventory_snapshot` and
+`process_snapshot_only`; processes that start later are not observed. On
+non-Windows systems the process source is reported as unsupported while FIM
+remains usable.
+
+`detect` runs until Ctrl+C. It reconciles configured roots every 60 seconds by
+default; `--rescan-interval-seconds` accepts 5 through 3600 seconds. A native
+notification triggers a coalesced rescan; timer-driven reconciliation is
+reported separately. Neither mechanism guarantees capture of transient
+changes. The watcher queue is bounded to 1024 notifications and each
+notification is limited to 256 paths. Overflow triggers a reconciliation,
+reports dropped notification/path counts, and exits nonzero because transient
+loss cannot be ruled out. Watcher, scan, and output failures are surfaced;
+there is no success-shaped fallback. Duplicate alerts are suppressed for up
+to 10 minutes with a bounded 4096-entry cache, and suppression/eviction counts
+are included in status records.
+
+Detection and FIM are read-only and local. They do not delete, modify,
+quarantine, block, or terminate anything; they do not change Windows settings
+or disable/replace Windows Defender or Windows Firewall. No data is sent over
+the network. The default process inventory is still a single snapshot, not
+continuous process monitoring.
+
 ## Safety and Windows limitations
 
 - This is a user-mode prototype, not an installed Windows service or a
@@ -63,8 +109,8 @@ that begin and end before a rescan.
 - FIM does not monitor file metadata independently of content hashes, and it
   does not persist a baseline across restarts.
 - The agent does not collect registry, network, service, logon, or
-  security-product state. It performs no threat detection or policy
-  enforcement.
+  security-product state. Rule matches are local configured observations, not
+  a general malware verdict or policy enforcement.
 - There is no kernel driver, process termination, quarantine, or other
   destructive action. Windows Defender and Windows Firewall are neither
   disabled nor replaced.

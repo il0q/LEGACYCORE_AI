@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
+pub mod detection;
 pub mod fim;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
