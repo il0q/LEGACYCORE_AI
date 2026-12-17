@@ -1,4 +1,4 @@
-use crate::fim::{FileEventType, FileIntegrityEvent, ScanCause};
+use crate::fim::{FileEventType, FileIntegrityEvent, QueueOverflow, ScanCause};
 use crate::ProcessInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -155,6 +155,10 @@ pub struct DetectionStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dropped_paths: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_notifications_saturated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_paths_saturated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed_repeats: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedup_cache_evictions: Option<u64>,
@@ -169,6 +173,8 @@ impl DetectionStatus {
             detail,
             dropped_notifications: None,
             dropped_paths: None,
+            dropped_notifications_saturated: None,
+            dropped_paths_saturated: None,
             suppressed_repeats: None,
             dedup_cache_evictions: None,
         })
@@ -177,6 +183,16 @@ impl DetectionStatus {
     pub fn with_queue_counts(mut self, dropped_notifications: u64, dropped_paths: u64) -> Self {
         self.dropped_notifications = Some(dropped_notifications);
         self.dropped_paths = Some(dropped_paths);
+        self.dropped_notifications_saturated = Some(false);
+        self.dropped_paths_saturated = Some(false);
+        self
+    }
+
+    pub fn with_queue_overflow(mut self, counts: QueueOverflow) -> Self {
+        self.dropped_notifications = Some(counts.dropped_notifications);
+        self.dropped_paths = Some(counts.dropped_paths);
+        self.dropped_notifications_saturated = Some(counts.dropped_notifications_saturated);
+        self.dropped_paths_saturated = Some(counts.dropped_paths_saturated);
         self
     }
 

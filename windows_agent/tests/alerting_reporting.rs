@@ -73,6 +73,7 @@ fn report_cli_exports_bounded_summary_and_status_reads_same_local_log() {
     assert!(report_result.stdout.is_empty());
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(report["schema_version"], 3);
     assert_eq!(report["coverage_state"], "last_session_completed");
     assert_eq!(report["alert_count"], 1);
     assert_eq!(report["severity_counts"]["info"], 1);
@@ -84,6 +85,7 @@ fn report_cli_exports_bounded_summary_and_status_reads_same_local_log() {
         .unwrap();
     assert!(status_result.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status_result.stdout).unwrap();
+    assert_eq!(status["schema_version"], 3);
     assert_eq!(status["coverage_state"], "last_session_completed");
     assert_eq!(status["component_health"].as_array().unwrap().len(), 3);
 
@@ -124,7 +126,13 @@ fn degraded_or_incomplete_logs_never_produce_a_clean_coverage_state() {
         .iter()
         .find(|component| component["source"] == "fim")
         .unwrap();
-    assert_eq!(fim["dropped_notifications"], 4);
+    assert_eq!(fim["dropped_notifications"]["state"], "exact");
+    assert_eq!(fim["dropped_notifications"]["value"], 4);
+    assert_eq!(fim["loss_assessment"]["status"], "known");
+    assert!(fim["detail"]
+        .as_str()
+        .unwrap()
+        .contains("not counts of file changes lost"));
     assert!(status["warnings"].as_array().unwrap().len() >= 2);
 }
 

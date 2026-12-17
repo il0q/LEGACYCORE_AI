@@ -8,7 +8,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const EVENT_LOG_SCHEMA_VERSION: u32 = 1;
+pub const EVENT_LOG_SCHEMA_VERSION: u32 = 2;
+const LEGACY_EVENT_LOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_EVENT_LOG_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_EVENT_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -264,6 +265,7 @@ pub struct EventLogReader {
     saw_start: bool,
     saw_end: bool,
     session_complete: bool,
+    schema_version: Option<u32>,
     last_fim_event_sequence: Option<u64>,
     process_snapshot_sequence: Option<u64>,
 }
@@ -287,6 +289,7 @@ impl EventLogReader {
             saw_start: false,
             saw_end: false,
             session_complete: false,
+            schema_version: None,
             last_fim_event_sequence: None,
             process_snapshot_sequence: None,
         })
@@ -324,8 +327,19 @@ impl EventLogReader {
         let record: EventLogRecord = serde_json::from_slice(&line).map_err(|error| {
             EventLogError::InvalidRecord(format!("invalid JSONL record: {error}"))
         })?;
-        if record.schema_version != EVENT_LOG_SCHEMA_VERSION {
+        if !matches!(
+            record.schema_version,
+            LEGACY_EVENT_LOG_SCHEMA_VERSION | EVENT_LOG_SCHEMA_VERSION
+        ) {
             return Err(EventLogError::UnsupportedSchema(record.schema_version));
+        }
+        if self
+            .schema_version
+            .is_some_and(|version| version != record.schema_version)
+        {
+            return Err(EventLogError::InvalidRecord(
+                "event log records use inconsistent schema versions".to_owned(),
+            ));
         }
         if record.sequence != self.expected_sequence {
             return Err(EventLogError::InvalidRecord(format!(
@@ -344,6 +358,7 @@ impl EventLogReader {
         self.validate_record_type(&record)?;
         validate_payload(&record)?;
         self.validate_correlation(&record)?;
+        self.schema_version = Some(record.schema_version);
         match record.record_type.as_str() {
             "fim_event" => self.last_fim_event_sequence = Some(record.sequence),
             "source_status"
@@ -369,6 +384,10 @@ impl EventLogReader {
 
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read
+    }
+
+    pub fn schema_version(&self) -> Option<u32> {
+        self.schema_version
     }
 
     fn validate_record_type(&mut self, record: &EventLogRecord) -> Result<(), EventLogError> {
@@ -548,6 +567,37 @@ fn validate_payload(record: &EventLogRecord) -> Result<(), EventLogError> {
                     .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
                 {
                     return Err(invalid("source_status counters must be unsigned integers"));
+                }
+                let saturated_field = format!("{field}_saturated");
+                let counter = record.payload.get(field).and_then(Value::as_u64);
+                let saturated = record.payload.get(&saturated_field);
+                match record.schema_version {
+                    LEGACY_EVENT_LOG_SCHEMA_VERSION if saturated.is_some() => {
+                        return Err(invalid(
+                            "legacy source_status records must not include saturation markers",
+                        ));
+                    }
+                    EVENT_LOG_SCHEMA_VERSION => match (counter, saturated) {
+                        (Some(count), Some(Value::Bool(is_saturated))) => {
+                            if *is_saturated && count != u64::MAX {
+                                return Err(invalid(
+                                    "saturated source_status counters must equal u64::MAX",
+                                ));
+                            }
+                        }
+                        (Some(_), _) => {
+                            return Err(invalid(
+                                "source_status counters require an explicit saturation marker",
+                            ));
+                        }
+                        (None, None) => {}
+                        (None, Some(_)) => {
+                            return Err(invalid(
+                                "source_status saturation markers require a counter value",
+                            ));
+                        }
+                    },
+                    _ => {}
                 }
             }
         }

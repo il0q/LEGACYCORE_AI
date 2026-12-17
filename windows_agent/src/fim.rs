@@ -7,9 +7,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -62,6 +61,8 @@ pub struct FimBatch {
 pub struct QueueOverflow {
     pub dropped_notifications: u64,
     pub dropped_paths: u64,
+    pub dropped_notifications_saturated: bool,
+    pub dropped_paths_saturated: bool,
 }
 
 #[derive(Debug)]
@@ -106,12 +107,14 @@ impl fmt::Display for FimError {
             Self::QueueOverflow(counts) => write!(
                 formatter,
                 "file watcher queue overflowed ({} notifications, {} paths dropped)",
-                counts.dropped_notifications, counts.dropped_paths
+                counts.notification_count_label(),
+                counts.path_count_label()
             ),
             Self::OverflowReconciliation { counts, source } => write!(
                 formatter,
                 "file watcher queue overflowed ({} notifications, {} paths dropped) and reconciliation failed: {source}",
-                counts.dropped_notifications, counts.dropped_paths
+                counts.notification_count_label(),
+                counts.path_count_label()
             ),
             Self::Serialization(error) => {
                 write!(
@@ -121,6 +124,27 @@ impl fmt::Display for FimError {
             }
             Self::Clock(error) => write!(formatter, "system clock error: {error}"),
         }
+    }
+}
+
+impl QueueOverflow {
+    fn notification_count_label(&self) -> String {
+        count_label(
+            self.dropped_notifications,
+            self.dropped_notifications_saturated,
+        )
+    }
+
+    fn path_count_label(&self) -> String {
+        count_label(self.dropped_paths, self.dropped_paths_saturated)
+    }
+}
+
+fn count_label(count: u64, saturated: bool) -> String {
+    if saturated {
+        format!("at least {count}")
+    } else {
+        count.to_string()
     }
 }
 
@@ -198,29 +222,63 @@ impl FileIntegrityMonitor {
 }
 
 #[derive(Debug, Default)]
+struct SaturatingCounter {
+    value: u64,
+    saturated: bool,
+}
+
+impl SaturatingCounter {
+    fn increment(&mut self, amount: u64) {
+        match self.value.checked_add(amount) {
+            Some(value) => self.value = value,
+            None => {
+                self.value = u64::MAX;
+                self.saturated = true;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (u64, bool) {
+        (self.value, self.saturated)
+    }
+}
+
+#[derive(Debug, Default)]
 struct QueueHealth {
-    dropped_notifications: AtomicU64,
-    dropped_paths: AtomicU64,
+    counters: Mutex<QueueCounters>,
+}
+
+#[derive(Debug, Default)]
+struct QueueCounters {
+    dropped_notifications: SaturatingCounter,
+    dropped_paths: SaturatingCounter,
 }
 
 impl QueueHealth {
     fn record_drop(&self, path_count: usize) {
-        saturating_increment(&self.dropped_notifications, 1);
-        saturating_increment(&self.dropped_paths, path_count as u64);
+        let mut counters = self
+            .counters
+            .lock()
+            .expect("FIM queue counters mutex poisoned");
+        counters.dropped_notifications.increment(1);
+        counters.dropped_paths.increment(path_count as u64);
     }
 
     fn counts(&self) -> QueueOverflow {
+        let counters = self
+            .counters
+            .lock()
+            .expect("FIM queue counters mutex poisoned");
+        let (dropped_notifications, dropped_notifications_saturated) =
+            counters.dropped_notifications.snapshot();
+        let (dropped_paths, dropped_paths_saturated) = counters.dropped_paths.snapshot();
         QueueOverflow {
-            dropped_notifications: self.dropped_notifications.load(Ordering::Relaxed),
-            dropped_paths: self.dropped_paths.load(Ordering::Relaxed),
+            dropped_notifications,
+            dropped_paths,
+            dropped_notifications_saturated,
+            dropped_paths_saturated,
         }
     }
-}
-
-fn saturating_increment(counter: &AtomicU64, amount: u64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
 }
 
 /// Owns the native watcher and a bounded stream of its notifications.
@@ -642,6 +700,8 @@ mod tests {
             QueueOverflow {
                 dropped_notifications: 1,
                 dropped_paths: 0,
+                dropped_notifications_saturated: false,
+                dropped_paths_saturated: false,
             }
         );
     }
@@ -662,6 +722,8 @@ mod tests {
             QueueOverflow {
                 dropped_notifications: 1,
                 dropped_paths: (MAX_PATHS_PER_NOTIFICATION + 1) as u64,
+                dropped_notifications_saturated: false,
+                dropped_paths_saturated: false,
             }
         );
     }
@@ -680,11 +742,38 @@ mod tests {
             Err(FimError::OverflowReconciliation {
                 counts: QueueOverflow {
                     dropped_notifications: 1,
-                    dropped_paths: 3
+                    dropped_paths: 3,
+                    dropped_notifications_saturated: false,
+                    dropped_paths_saturated: false,
                 },
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn saturating_counter_tracks_exact_values_and_marks_overflow() {
+        let mut ordinary = SaturatingCounter::default();
+        ordinary.increment(7);
+        assert_eq!(ordinary.snapshot(), (7, false));
+
+        let mut at_max = SaturatingCounter {
+            value: u64::MAX - 1,
+            saturated: false,
+        };
+        at_max.increment(1);
+        assert_eq!(at_max.snapshot(), (u64::MAX, false));
+        at_max.increment(1);
+        assert_eq!(at_max.snapshot(), (u64::MAX, true));
+        at_max.increment(10);
+        assert_eq!(at_max.snapshot(), (u64::MAX, true));
+
+        let mut over_max = SaturatingCounter {
+            value: u64::MAX - 1,
+            saturated: false,
+        };
+        over_max.increment(2);
+        assert_eq!(over_max.snapshot(), (u64::MAX, true));
     }
 
     #[cfg(unix)]

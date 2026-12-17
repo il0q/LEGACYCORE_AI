@@ -11,7 +11,7 @@ use legacycore_windows_agent::detection::{
     DetectionAlert, DetectionEngine, DetectionError, DetectionRecord, DetectionStatus,
 };
 use legacycore_windows_agent::event_log::{EventLogError, EventLogWriter};
-use legacycore_windows_agent::fim::{watch_directories, FimError, FimWatcher, QueueOverflow};
+use legacycore_windows_agent::fim::{watch_directories, FimError, FimWatcher};
 use legacycore_windows_agent::intelligence::pipeline::analyze_event_logs;
 use legacycore_windows_agent::report::build_report;
 use legacycore_windows_agent::{inventory_processes, InventoryError};
@@ -21,26 +21,52 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     match args.first() {
+        Some(argument) if is_help_argument(argument) => {
+            write_general_help()?;
+        }
         None => {
             run_process_inventory()?;
+        }
+        Some(command) if command == OsStr::new("inventory") && has_help_argument(&args[1..]) => {
+            write_general_help()?;
         }
         Some(command) if command == OsStr::new("inventory") && args.len() == 1 => {
             run_process_inventory()?;
         }
         Some(command) if command == OsStr::new("fim") => {
-            run_file_integrity_monitor(&args[1..])?;
+            if has_help_argument(&args[1..]) {
+                write_fim_help()?;
+            } else {
+                run_file_integrity_monitor(&args[1..])?;
+            }
         }
         Some(command) if command == OsStr::new("detect") => {
-            run_detection(&args[1..])?;
+            if has_help_argument(&args[1..]) {
+                write_detect_help()?;
+            } else {
+                run_detection(&args[1..])?;
+            }
         }
         Some(command) if command == OsStr::new("status") => {
-            run_status(&args[1..])?;
+            if has_help_argument(&args[1..]) {
+                write_status_help()?;
+            } else {
+                run_status(&args[1..])?;
+            }
         }
         Some(command) if command == OsStr::new("report") => {
-            run_report(&args[1..])?;
+            if has_help_argument(&args[1..]) {
+                write_report_help()?;
+            } else {
+                run_report(&args[1..])?;
+            }
         }
         Some(command) if command == OsStr::new("intelligence") => {
-            run_intelligence(&args[1..])?;
+            if has_help_argument(&args[1..]) {
+                write_intelligence_help()?;
+            } else {
+                run_intelligence(&args[1..])?;
+            }
         }
         Some(command) => {
             return Err(io::Error::new(
@@ -51,6 +77,88 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn is_help_argument(argument: &OsStr) -> bool {
+    argument == OsStr::new("--help") || argument == OsStr::new("-h")
+}
+
+fn has_help_argument(arguments: &[OsString]) -> bool {
+    arguments.iter().any(|argument| is_help_argument(argument))
+}
+
+fn write_general_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "LEGACYCORE AI Windows Agent\n\
+         Usage: legacycore-windows-agent [COMMAND] [OPTIONS]\n\
+\n\
+         Commands:\n\
+           inventory                         Print a read-only process snapshot (default)\n\
+           fim --watch-dir <PATH>            Monitor explicitly selected directories\n\
+           detect --watch-dir <PATH> [OPTIONS]\n\
+           status --event-log <PATH>         Summarize recorded source health\n\
+           report --event-log <PATH> [OPTIONS]\n\
+           intelligence --event-log <PATH> [OPTIONS]\n\
+\n\
+         Use --help or -h after any command. report and intelligence accept repeated\n\
+         --event-log options; use their command help for output options.\n"
+    )
+}
+
+fn write_fim_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "Usage: legacycore-windows-agent fim --watch-dir <PATH> [--watch-dir <PATH>...]\n\
+         At least one explicit watch directory is required. FIM is read-only.\n"
+    )
+}
+
+fn write_detect_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "Usage: legacycore-windows-agent detect --watch-dir <PATH> [OPTIONS]\n\
+         Options:\n\
+           --watch-dir <PATH>                 Add a watched directory (required; repeatable)\n\
+           --rules <PATH>                     Load a rules file (optional; once)\n\
+           --event-log <NEW_PATH>             Create a new local event log (optional; once)\n\
+           --rescan-interval-seconds <N>       Set reconciliation interval, 5 through 3600 (default: 60)\n"
+    )
+}
+
+fn write_status_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "Usage: legacycore-windows-agent status --event-log <PATH> [--event-log <PATH>...]\n\
+         Reads one or more local event logs and prints their latest recorded health.\n"
+    )
+}
+
+fn write_report_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "Usage: legacycore-windows-agent report --event-log <PATH> [OPTIONS]\n\
+         Options:\n\
+           --event-log <PATH>                 Read an event log (required; repeatable)\n\
+           --output <NEW_PATH>                Create a new JSON report file (optional; once)\n\
+           --intelligence                     Include the local Intelligence report\n\
+           --help, -h                         Show this help\n\
+         Without --intelligence, emits the versioned security report. With it, emits\n\
+         a versioned wrapper containing both security and Intelligence reports.\n"
+    )
+}
+
+fn write_intelligence_help() -> io::Result<()> {
+    write!(
+        io::stdout().lock(),
+        "Usage: legacycore-windows-agent intelligence --event-log <PATH> [OPTIONS]\n\
+         Options:\n\
+           --event-log <PATH>                 Read an event log (required; repeatable)\n\
+           --output <NEW_PATH>                Create a new JSON report file (optional; once)\n\
+           --help, -h                         Show this help\n\
+         Analysis is local and read-only. Malformed or incomplete records are not\n\
+         treated as evidence that the system is safe.\n"
+    )
 }
 
 #[derive(Debug)]
@@ -295,10 +403,17 @@ fn run_detection(args: &[OsString]) -> Result<(), Box<dyn Error>> {
                             "degraded",
                             Some(format!(
                                 "overflow reconciliation failed: {source}; {} notifications and {} paths were dropped",
-                                counts.dropped_notifications, counts.dropped_paths
+                                queue_count_label(
+                                    counts.dropped_notifications,
+                                    counts.dropped_notifications_saturated
+                                ),
+                                queue_count_label(
+                                    counts.dropped_paths,
+                                    counts.dropped_paths_saturated
+                                )
                             )),
                         )?
-                        .with_queue_counts(counts.dropped_notifications, counts.dropped_paths)
+                        .with_queue_overflow(*counts)
                     }
                     _ => DetectionStatus::new("fim", "degraded", Some(error.to_string()))?,
                 }
@@ -328,22 +443,20 @@ fn run_detection(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             }
         }
 
-        if let Some(QueueOverflow {
-            dropped_notifications,
-            dropped_paths,
-        }) = batch.overflow
-        {
+        if let Some(counts) = batch.overflow {
             let detail = format!(
-                "notification loss detected; reconciliation completed but transient changes may be unrecoverable ({dropped_notifications} notifications, {dropped_paths} paths dropped)"
+                "notification loss detected; reconciliation completed but transient changes may be unrecoverable ({} notifications, {} paths dropped)",
+                queue_count_label(
+                    counts.dropped_notifications,
+                    counts.dropped_notifications_saturated
+                ),
+                queue_count_label(counts.dropped_paths, counts.dropped_paths_saturated)
             );
             let status = DetectionStatus::new("fim", "degraded", Some(detail))?
-                .with_queue_counts(dropped_notifications, dropped_paths)
+                .with_queue_overflow(counts)
                 .with_dedup_counts(engine.suppressed_repeats(), engine.dedup_cache_evictions());
             write_status_with_log(&mut output, &mut event_log, status)?;
-            return Err(Box::new(FimError::QueueOverflow(QueueOverflow {
-                dropped_notifications,
-                dropped_paths,
-            })));
+            return Err(Box::new(FimError::QueueOverflow(counts)));
         }
 
         let scan_status =
@@ -356,6 +469,14 @@ fn run_detection(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         )?
         .with_dedup_counts(engine.suppressed_repeats(), engine.dedup_cache_evictions());
         write_status_with_log(&mut output, &mut event_log, runtime_status)?;
+    }
+}
+
+fn queue_count_label(count: u64, saturated: bool) -> String {
+    if saturated {
+        format!("at least {count}")
+    } else {
+        count.to_string()
     }
 }
 
@@ -492,7 +613,7 @@ fn run_status(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let report = build_report(&args.event_logs)?;
     let coverage_state = report.coverage_state.clone();
     let status = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 3,
         "generated_at_utc_unix_ms": report.generated_at_utc_unix_ms,
         "coverage_state": report.coverage_state,
         "complete_sessions": report.complete_sessions,
@@ -516,7 +637,7 @@ fn run_report(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let mut encoded = if args.include_intelligence {
         let intelligence = analyze_event_logs(&args.event_logs)?;
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 3,
             "report": report,
             "intelligence": intelligence
         }))?

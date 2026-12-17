@@ -2,9 +2,12 @@ use super::alert::{build_intelligence_alerts, AlertBuildError, IntelligenceAlert
 use super::behavior::{BehaviorAnalysis, BehaviorConfig, BehaviorEngine, BehaviorError};
 use super::confidence::{ConfidenceAssessment, ConfidenceLevel};
 use super::correlation::{correlate_events, CorrelationError, MAX_CORRELATIONS_PER_SESSION};
-use super::coverage::{CoverageAssessment, CoverageSource, CoverageState, SourceCoverage};
+use super::coverage::{
+    CounterObservation, CoverageAssessment, CoverageSource, CoverageState, LossAssessment,
+    LossIndicator, SourceCoverage,
+};
 use super::model::{EventCorrelation, EventReference, ModelError, SessionId, UnifiedEvent};
-use crate::event_log::{EventLogError, EventLogReader, EventLogRecord, EVENT_LOG_SCHEMA_VERSION};
+use crate::event_log::{EventLogError, EventLogReader, EventLogRecord};
 use crate::fim::{FileEventType, FileIntegrityEvent};
 use crate::ProcessInfo;
 use serde::Serialize;
@@ -16,7 +19,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const INTELLIGENCE_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const INTELLIGENCE_REPORT_SCHEMA_VERSION: u32 = 3;
 const MAX_INPUT_LOGS: usize = 64;
 const MAX_TOTAL_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RECORDS_PER_LOG: usize = 100_000;
@@ -159,8 +162,11 @@ pub struct LegacyAlertReference {
 
 #[derive(Debug, Serialize)]
 pub struct DataLossIndicators {
-    pub dropped_notifications: u64,
-    pub dropped_paths: u64,
+    pub assessment: LossAssessment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_notifications: Option<CounterObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_paths: Option<CounterObservation>,
     pub accepted_late_events: usize,
     pub rejected_late_events: usize,
     pub path_details_truncated: bool,
@@ -173,8 +179,9 @@ struct StatusSummary {
     fim_seen: bool,
     fim_state: Option<String>,
     fim_degraded: bool,
-    dropped_notifications: u64,
-    dropped_paths: u64,
+    fim_degradation_unquantified: bool,
+    dropped_notifications: Option<CounterObservation>,
+    dropped_paths: Option<CounterObservation>,
     process_seen: bool,
     process_state: Option<String>,
     process_statuses: BTreeMap<u64, RawProcessStatus>,
@@ -316,6 +323,9 @@ fn analyze_one_log(
     }
 
     let input_bytes = reader.bytes_read();
+    let source_log_schema_version = reader.schema_version().ok_or_else(|| {
+        IntelligenceError::InvalidInput("event log contains no records".to_owned())
+    })?;
     let session_complete = reader.session_complete();
     let digest = hasher.finalize();
     let session_id = SessionId::new(format!("log-{}", to_hex(&digest)))?;
@@ -443,12 +453,13 @@ fn analyze_one_log(
     let legacy_alert_count = legacy_alerts.len();
     let legacy_alerts_omitted = legacy_alert_count.saturating_sub(MAX_LEGACY_ALERT_SAMPLES);
     legacy_alerts.truncate(MAX_LEGACY_ALERT_SAMPLES);
+    let data_loss_assessment = summarize_loss_assessments(coverage.sources());
 
     Ok(AnalyzedLog {
         input_bytes,
         report: SessionIntelligenceReport {
             session_id,
-            source_log_schema_version: EVENT_LOG_SCHEMA_VERSION,
+            source_log_schema_version,
             session_complete,
             coverage,
             confidence,
@@ -459,6 +470,7 @@ fn analyze_one_log(
             legacy_alerts,
             legacy_alerts_omitted,
             data_loss: DataLossIndicators {
+                assessment: data_loss_assessment,
                 dropped_notifications: statuses.dropped_notifications,
                 dropped_paths: statuses.dropped_paths,
                 accepted_late_events,
@@ -509,16 +521,18 @@ fn collect_status(
 ) -> Result<(), IntelligenceError> {
     let source = required_str(&record.payload, "source")?;
     let state = required_str(&record.payload, "state")?;
-    let dropped_notifications = optional_u64(&record.payload, "dropped_notifications")?;
-    let dropped_paths = optional_u64(&record.payload, "dropped_paths")?;
+    let dropped_notifications = optional_counter(&record.payload, "dropped_notifications")?;
+    let dropped_paths = optional_counter(&record.payload, "dropped_paths")?;
     match source {
         "fim" => {
             summary.fim_seen = true;
             summary.fim_state = Some(state.to_owned());
-            summary.dropped_notifications = dropped_notifications;
-            summary.dropped_paths = dropped_paths;
-            summary.fim_degraded |=
-                state == "degraded" || dropped_notifications > 0 || dropped_paths > 0;
+            retain_max_reported_counter(&mut summary.dropped_notifications, dropped_notifications);
+            retain_max_reported_counter(&mut summary.dropped_paths, dropped_paths);
+            let has_positive_drop_count = has_positive_or_saturated_counter(dropped_notifications)
+                || has_positive_or_saturated_counter(dropped_paths);
+            summary.fim_degraded |= state == "degraded" || has_positive_drop_count;
+            summary.fim_degradation_unquantified |= state == "degraded" && !has_positive_drop_count;
         }
         "process_inventory" => {
             summary.process_seen = true;
@@ -600,8 +614,24 @@ fn build_source_coverage(
     } else {
         CoverageState::Degraded
     };
-    let event_log_detail = (event_log_state != CoverageState::Complete)
-        .then(|| "The log is incomplete or recorded an event-log write failure.".to_owned());
+    let event_log_loss = if !session_complete {
+        LossAssessment::Unknown {
+            reason: "The session is incomplete, so the total event-log loss is unknown.".to_owned(),
+            indicators: vec![LossIndicator::IncompleteSession],
+        }
+    } else if statuses.event_log_degraded {
+        LossAssessment::Unknown {
+            reason: "The event log recorded a write failure; the number of unrecorded events is unknown."
+                .to_owned(),
+            indicators: vec![LossIndicator::SourceDegraded],
+        }
+    } else {
+        LossAssessment::no_evidence()
+    };
+    let event_log_detail = (!event_log_loss.is_no_evidence()).then(|| {
+        "The log is incomplete or recorded an event-log write failure; no missing-event count is inferred."
+            .to_owned()
+    });
 
     let fim_state = if !statuses.fim_seen {
         CoverageState::Unknown
@@ -614,12 +644,54 @@ fn build_source_coverage(
             _ => CoverageState::Unknown,
         }
     };
+    let fim_loss_indicators = fim_loss_indicators(statuses);
+    let fim_loss = if !session_complete {
+        LossAssessment::Unknown {
+            reason: "The session is incomplete, so additional FIM loss may not have been recorded."
+                .to_owned(),
+            indicators: with_incomplete_indicator(fim_loss_indicators),
+        }
+    } else if statuses.fim_degradation_unquantified {
+        LossAssessment::Unknown {
+            reason: "FIM reported degraded coverage without a positive dropped-item counter."
+                .to_owned(),
+            indicators: fim_loss_indicators,
+        }
+    } else if matches!(
+        fim_state,
+        CoverageState::Unknown | CoverageState::Unavailable
+    ) {
+        let mut indicators = fim_loss_indicators;
+        indicators.push(LossIndicator::SourceUnavailable);
+        LossAssessment::Unknown {
+            reason: "FIM did not provide a usable coverage status, so loss cannot be assessed."
+                .to_owned(),
+            indicators,
+        }
+    } else if fim_loss_indicators.iter().any(is_saturated_loss_indicator) {
+        LossAssessment::Unknown {
+            reason: "A FIM queue counter saturated at u64::MAX; its exact total is unknown."
+                .to_owned(),
+            indicators: fim_loss_indicators,
+        }
+    } else if !fim_loss_indicators.is_empty() {
+        LossAssessment::Known {
+            indicators: fim_loss_indicators,
+        }
+    } else {
+        LossAssessment::no_evidence()
+    };
     let fim_detail = match fim_state {
-        CoverageState::Complete => None,
-        _ if statuses.dropped_notifications > 0 || statuses.dropped_paths > 0 => Some(format!(
-            "FIM reported {} dropped notification(s) and {} dropped path(s).",
-            statuses.dropped_notifications, statuses.dropped_paths
-        )),
+        CoverageState::Complete if fim_loss.is_no_evidence() => None,
+        _ if has_positive_or_saturated_counter(statuses.dropped_notifications)
+            || has_positive_or_saturated_counter(statuses.dropped_paths) =>
+        {
+            Some(format!(
+                "FIM reported dropped notification count {} and dropped path count {}; these are queue counters, not counts of file changes lost.",
+                counter_label(statuses.dropped_notifications),
+                counter_label(statuses.dropped_paths)
+            ))
+        }
         CoverageState::Unknown if !statuses.fim_seen => {
             Some("No FIM status was recorded in the event log.".to_owned())
         }
@@ -639,6 +711,15 @@ fn build_source_coverage(
             _ => CoverageState::Unknown,
         }
     };
+    let process_loss = if process_state == CoverageState::Degraded {
+        LossAssessment::Unknown {
+            reason: "Process inventory reported degraded coverage without a loss counter."
+                .to_owned(),
+            indicators: vec![LossIndicator::SourceDegraded],
+        }
+    } else {
+        LossAssessment::no_evidence()
+    };
     let process_detail = match process_state {
         CoverageState::Limited => Some(
             "Only a point-in-time process inventory snapshot is recorded; later process activity is not observed."
@@ -656,25 +737,25 @@ fn build_source_coverage(
         SourceCoverage::new(
             CoverageSource::EventLog,
             event_log_state,
-            u64::from(event_log_state != CoverageState::Complete),
+            event_log_loss,
             event_log_detail,
         )?,
         SourceCoverage::new(
             CoverageSource::Fim,
             fim_state,
-            statuses.dropped_notifications,
+            fim_loss,
             fim_detail,
         )?,
         SourceCoverage::new(
             CoverageSource::ProcessInventorySnapshot,
             process_state,
-            0,
+            process_loss,
             process_detail,
         )?,
         SourceCoverage::new(
             CoverageSource::ProcessActivity,
             CoverageState::NotCollected,
-            0,
+            LossAssessment::no_evidence(),
             Some(
                 "No continuous process-activity source exists; process-to-file attribution is unavailable."
                     .to_owned(),
@@ -689,7 +770,9 @@ fn build_source_coverage(
             "The input log is incomplete; absence of records is not treated as inactivity."
                 .to_owned()
         },
-        if statuses.dropped_notifications > 0 || statuses.dropped_paths > 0 {
+        if has_positive_or_saturated_counter(statuses.dropped_notifications)
+            || has_positive_or_saturated_counter(statuses.dropped_paths)
+        {
             "FIM reported dropped notifications or paths; transient changes may be missing."
                 .to_owned()
         } else {
@@ -712,6 +795,34 @@ fn finalize_coverage(
             "Analysis limitations: {late_events_rejected} late event(s) excluded; path details truncated={path_details_truncated}; correlations truncated={correlations_truncated}."
         )
     });
+    let analysis_loss = if path_details_truncated || correlations_truncated {
+        let mut indicators = Vec::new();
+        if late_events_rejected > 0 {
+            indicators.push(LossIndicator::LateEventsRejected {
+                count: late_events_rejected as u64,
+            });
+        }
+        if path_details_truncated {
+            indicators.push(LossIndicator::PathDetailsTruncated);
+        }
+        if correlations_truncated {
+            indicators.push(LossIndicator::CorrelationsTruncated);
+        }
+        LossAssessment::Unknown {
+            reason:
+                "Analysis output was truncated or bounded; omitted details cannot be enumerated."
+                    .to_owned(),
+            indicators,
+        }
+    } else if late_events_rejected > 0 {
+        LossAssessment::Known {
+            indicators: vec![LossIndicator::LateEventsRejected {
+                count: late_events_rejected as u64,
+            }],
+        }
+    } else {
+        LossAssessment::no_evidence()
+    };
     let analysis_source = SourceCoverage::new(
         CoverageSource::IntelligenceAnalysis,
         if analysis_degraded {
@@ -719,7 +830,7 @@ fn finalize_coverage(
         } else {
             CoverageState::Complete
         },
-        late_events_rejected as u64,
+        analysis_loss,
         analysis_detail,
     )?;
     let mut sources = base.sources().to_vec();
@@ -735,6 +846,7 @@ fn finalize_coverage(
             "{late_events_rejected} late event(s) exceeded the configured allowance and were excluded."
         ));
     }
+
     if path_details_truncated {
         reasons.push("One or more paths or path details were not retained.".to_owned());
     }
@@ -742,6 +854,101 @@ fn finalize_coverage(
         reasons.push("Correlation output reached its configured resource limit.".to_owned());
     }
     Ok(CoverageAssessment::new(state, sources, reasons)?)
+}
+
+fn fim_loss_indicators(statuses: &StatusSummary) -> Vec<LossIndicator> {
+    let mut indicators = Vec::new();
+    match statuses.dropped_notifications {
+        Some(CounterObservation::Exact { value }) if value > 0 => {
+            indicators.push(LossIndicator::DroppedNotifications { count: value });
+        }
+        Some(CounterObservation::Saturated { lower_bound }) => {
+            indicators.push(LossIndicator::DroppedNotificationsSaturated { lower_bound });
+        }
+        _ => {}
+    }
+    match statuses.dropped_paths {
+        Some(CounterObservation::Exact { value }) if value > 0 => {
+            indicators.push(LossIndicator::DroppedPaths { count: value });
+        }
+        Some(CounterObservation::Saturated { lower_bound }) => {
+            indicators.push(LossIndicator::DroppedPathsSaturated { lower_bound });
+        }
+        _ => {}
+    }
+    indicators
+}
+
+fn has_positive_or_saturated_counter(counter: Option<CounterObservation>) -> bool {
+    matches!(
+        counter,
+        Some(CounterObservation::Exact { value: 1.. }) | Some(CounterObservation::Saturated { .. })
+    )
+}
+
+fn is_saturated_loss_indicator(indicator: &LossIndicator) -> bool {
+    matches!(
+        indicator,
+        LossIndicator::DroppedNotificationsSaturated { .. }
+            | LossIndicator::DroppedPathsSaturated { .. }
+    )
+}
+
+fn counter_label(counter: Option<CounterObservation>) -> String {
+    match counter {
+        None => "not reported".to_owned(),
+        Some(CounterObservation::Exact { value }) => format!("{value} (exact)"),
+        Some(CounterObservation::Saturated { lower_bound }) => {
+            format!("at least {lower_bound} (saturated)")
+        }
+    }
+}
+
+fn with_incomplete_indicator(mut indicators: Vec<LossIndicator>) -> Vec<LossIndicator> {
+    indicators.push(LossIndicator::IncompleteSession);
+    indicators
+}
+
+fn summarize_loss_assessments(sources: &[SourceCoverage]) -> LossAssessment {
+    let mut indicators = Vec::new();
+    let mut unknown_reasons = Vec::new();
+    for source in sources {
+        match source.loss_assessment() {
+            LossAssessment::NoEvidence => {}
+            LossAssessment::Known {
+                indicators: source_indicators,
+            } => {
+                for indicator in source_indicators {
+                    if !indicators.contains(indicator) {
+                        indicators.push(indicator.clone());
+                    }
+                }
+            }
+            LossAssessment::Unknown {
+                reason,
+                indicators: source_indicators,
+            } => {
+                if !unknown_reasons.contains(reason) {
+                    unknown_reasons.push(reason.clone());
+                }
+                for indicator in source_indicators {
+                    if !indicators.contains(indicator) {
+                        indicators.push(indicator.clone());
+                    }
+                }
+            }
+        }
+    }
+    if !unknown_reasons.is_empty() {
+        LossAssessment::Unknown {
+            reason: unknown_reasons.join(" "),
+            indicators,
+        }
+    } else if indicators.is_empty() {
+        LossAssessment::no_evidence()
+    } else {
+        LossAssessment::Known { indicators }
+    }
 }
 
 fn overall_confidence(
@@ -822,12 +1029,44 @@ fn required_u64(value: &Value, field: &str) -> Result<u64, IntelligenceError> {
     })
 }
 
-fn optional_u64(value: &Value, field: &str) -> Result<u64, IntelligenceError> {
+fn optional_u64(value: &Value, field: &str) -> Result<Option<u64>, IntelligenceError> {
     match value.get(field) {
-        None | Some(Value::Null) => Ok(0),
-        Some(value) => value.as_u64().ok_or_else(|| {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
             IntelligenceError::InvalidInput(format!("field {field} is not an unsigned integer"))
         }),
+    }
+}
+
+fn optional_counter(
+    payload: &Value,
+    field: &str,
+) -> Result<Option<CounterObservation>, IntelligenceError> {
+    let value = optional_u64(payload, field)?;
+    let saturated = optional_bool(payload, &format!("{field}_saturated"))?;
+    if value.is_none() && saturated.is_some() {
+        return Err(IntelligenceError::InvalidInput(format!(
+            "{field}_saturated appears without {field}"
+        )));
+    }
+    Ok(value.map(|value| CounterObservation::from_recorded_value(value, saturated)))
+}
+
+fn optional_bool(value: &Value, field: &str) -> Result<Option<bool>, IntelligenceError> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| {
+            IntelligenceError::InvalidInput(format!("field {field} is not a boolean"))
+        }),
+    }
+}
+
+fn retain_max_reported_counter(
+    current: &mut Option<CounterObservation>,
+    observed: Option<CounterObservation>,
+) {
+    if let Some(observed) = observed {
+        *current = Some(current.map_or(observed, |previous| previous.merge_cumulative(observed)));
     }
 }
 
@@ -848,9 +1087,10 @@ fn to_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::detection::{DetectionAlert, DetectionEvidence, DetectionStatus, Severity};
-    use crate::event_log::EventLogWriter;
-    use crate::fim::ScanCause;
+    use crate::event_log::{EventLogWriter, EVENT_LOG_SCHEMA_VERSION};
+    use crate::fim::{QueueOverflow, ScanCause};
     use crate::ProcessInfo;
+    use std::io::Write;
 
     fn write_legacy_log(path: &std::path::Path, complete: bool) {
         let mut writer = EventLogWriter::create(path).unwrap();
@@ -990,6 +1230,60 @@ mod tests {
         writer.write_session_end(1_200, true).unwrap();
     }
 
+    fn write_loss_log(
+        path: &std::path::Path,
+        fim_state: &str,
+        queue_counts: Option<(u64, u64)>,
+        complete: bool,
+    ) {
+        let mut writer = EventLogWriter::create(path).unwrap();
+        writer.write_session_start(1_000).unwrap();
+        let mut status = DetectionStatus::new("fim", fim_state, None).unwrap();
+        if let Some((notifications, paths)) = queue_counts {
+            status = status.with_queue_counts(notifications, paths);
+        }
+        writer.write_status(&status).unwrap();
+        if complete {
+            writer.write_session_end(1_200, true).unwrap();
+        }
+    }
+
+    fn write_v1_saturated_counter_log(path: &std::path::Path) {
+        let records = [
+            serde_json::json!({
+                "schema_version": 1,
+                "sequence": 1,
+                "timestamp_utc_unix_ms": 1_000,
+                "record_type": "session_start",
+                "payload": {"state": "started"}
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "sequence": 2,
+                "timestamp_utc_unix_ms": 1_100,
+                "record_type": "source_status",
+                "payload": {
+                    "source": "fim",
+                    "state": "degraded",
+                    "timestamp_utc_unix_ms": 1_100,
+                    "dropped_notifications": u64::MAX
+                }
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "sequence": 3,
+                "timestamp_utc_unix_ms": 1_200,
+                "record_type": "session_end",
+                "payload": {"complete": true}
+            }),
+        ];
+        let mut file = std::fs::File::create(path).unwrap();
+        for record in records {
+            serde_json::to_writer(&mut file, &record).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+    }
+
     #[test]
     fn analyzes_phase_four_logs_and_preserves_verified_source_references() {
         let temp = tempfile::tempdir().unwrap();
@@ -1034,6 +1328,264 @@ mod tests {
             .iter()
             .any(|limitation| limitation.contains("incomplete")));
         assert!(report.has_incomplete_or_degraded_sessions());
+        assert!(matches!(
+            &session.data_loss.assessment,
+            LossAssessment::Unknown { .. }
+        ));
+        let event_log_coverage = session
+            .coverage
+            .sources()
+            .iter()
+            .find(|source| source.source() == CoverageSource::EventLog)
+            .unwrap();
+        assert!(matches!(
+            event_log_coverage.loss_assessment(),
+            LossAssessment::Unknown { .. }
+        ));
+        let coverage_json = serde_json::to_value(&session.coverage).unwrap();
+        assert!(coverage_json["sources"][0].get("events_lost").is_none());
+    }
+
+    #[test]
+    fn loss_assessment_preserves_missing_zero_positive_and_unknown_counters() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing_path = temp.path().join("missing-counters.jsonl");
+        write_loss_log(&missing_path, "monitoring", None, true);
+        let missing = analyze_event_logs(&[missing_path]).unwrap();
+        let missing_data_loss = &missing.sessions[0].data_loss;
+        assert!(missing_data_loss.dropped_notifications.is_none());
+        assert!(missing_data_loss.dropped_paths.is_none());
+        assert!(matches!(
+            &missing_data_loss.assessment,
+            LossAssessment::NoEvidence
+        ));
+        let missing_json = serde_json::to_value(missing_data_loss).unwrap();
+        assert!(missing_json.get("dropped_notifications").is_none());
+        assert!(missing_json.get("dropped_paths").is_none());
+
+        let zero_path = temp.path().join("zero-counters.jsonl");
+        write_loss_log(&zero_path, "monitoring", Some((0, 0)), true);
+        let zero = analyze_event_logs(&[zero_path]).unwrap();
+        let zero_data_loss = &zero.sessions[0].data_loss;
+        assert_eq!(
+            zero_data_loss.dropped_notifications,
+            Some(CounterObservation::Exact { value: 0 })
+        );
+        assert_eq!(
+            zero_data_loss.dropped_paths,
+            Some(CounterObservation::Exact { value: 0 })
+        );
+        let zero_json = serde_json::to_value(zero_data_loss).unwrap();
+        assert_eq!(zero_json["dropped_notifications"]["state"], "exact");
+        assert_eq!(zero_json["dropped_notifications"]["value"], 0);
+        assert_eq!(zero_json["dropped_paths"]["state"], "exact");
+        assert_eq!(zero_json["dropped_paths"]["value"], 0);
+        assert!(matches!(
+            &zero_data_loss.assessment,
+            LossAssessment::NoEvidence
+        ));
+
+        let positive_path = temp.path().join("positive-counters.jsonl");
+        write_loss_log(&positive_path, "degraded", Some((2, 4)), true);
+        let positive = analyze_event_logs(&[positive_path]).unwrap();
+        let positive_session = &positive.sessions[0];
+        assert_eq!(
+            positive_session.data_loss.dropped_notifications,
+            Some(CounterObservation::Exact { value: 2 })
+        );
+        assert_eq!(
+            positive_session.data_loss.dropped_paths,
+            Some(CounterObservation::Exact { value: 4 })
+        );
+        assert!(matches!(
+            &positive_session.data_loss.assessment,
+            LossAssessment::Known { .. }
+        ));
+        assert!(positive_session
+            .coverage
+            .reasons()
+            .iter()
+            .any(|reason| reason.contains("dropped notifications")));
+
+        let unknown_path = temp.path().join("unknown-counters.jsonl");
+        write_loss_log(&unknown_path, "degraded", None, true);
+        let unknown = analyze_event_logs(&[unknown_path]).unwrap();
+        assert!(matches!(
+            &unknown.sessions[0].data_loss.assessment,
+            LossAssessment::Unknown { .. }
+        ));
+        assert!(unknown.sessions[0]
+            .data_loss
+            .dropped_notifications
+            .is_none());
+    }
+
+    #[test]
+    fn saturated_v2_counters_are_lower_bounds_and_make_loss_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("saturated-v2.jsonl");
+        let mut writer = EventLogWriter::create(&path).unwrap();
+        writer.write_session_start(1_000).unwrap();
+        writer
+            .write_status(
+                &DetectionStatus::new("fim", "degraded", None)
+                    .unwrap()
+                    .with_queue_overflow(QueueOverflow {
+                        dropped_notifications: u64::MAX,
+                        dropped_paths: u64::MAX,
+                        dropped_notifications_saturated: true,
+                        dropped_paths_saturated: true,
+                    }),
+            )
+            .unwrap();
+        writer.write_session_end(1_200, true).unwrap();
+
+        let report = analyze_event_logs(&[path]).unwrap();
+        let session = &report.sessions[0];
+        assert_eq!(session.source_log_schema_version, EVENT_LOG_SCHEMA_VERSION);
+        assert_eq!(
+            session.data_loss.dropped_notifications,
+            Some(CounterObservation::Saturated {
+                lower_bound: u64::MAX
+            })
+        );
+        assert_eq!(
+            session.data_loss.dropped_paths,
+            Some(CounterObservation::Saturated {
+                lower_bound: u64::MAX
+            })
+        );
+        assert!(matches!(
+            &session.data_loss.assessment,
+            LossAssessment::Unknown { .. }
+        ));
+        let fim = session
+            .coverage
+            .sources()
+            .iter()
+            .find(|source| source.source() == CoverageSource::Fim)
+            .unwrap();
+        assert!(matches!(
+            fim.loss_assessment(),
+            LossAssessment::Unknown { .. }
+        ));
+
+        let json = serde_json::to_value(session).unwrap();
+        assert_eq!(
+            json["data_loss"]["dropped_notifications"]["state"],
+            "saturated"
+        );
+        assert_eq!(
+            json["data_loss"]["dropped_notifications"]["lower_bound"],
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn explicitly_unsaturated_v2_maximum_remains_an_exact_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("exact-max-v2.jsonl");
+        write_loss_log(&path, "degraded", Some((u64::MAX, u64::MAX)), true);
+
+        let report = analyze_event_logs(&[path]).unwrap();
+        let session = &report.sessions[0];
+        assert_eq!(
+            session.data_loss.dropped_notifications,
+            Some(CounterObservation::Exact { value: u64::MAX })
+        );
+        assert!(matches!(
+            &session.data_loss.assessment,
+            LossAssessment::Known { .. }
+        ));
+    }
+
+    #[test]
+    fn legacy_v1_u64_max_counter_is_conservatively_reported_as_saturated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("saturated-v1.jsonl");
+        write_v1_saturated_counter_log(&path);
+
+        let report = analyze_event_logs(&[path]).unwrap();
+        let session = &report.sessions[0];
+        assert_eq!(session.source_log_schema_version, 1);
+        assert_eq!(
+            session.data_loss.dropped_notifications,
+            Some(CounterObservation::Saturated {
+                lower_bound: u64::MAX
+            })
+        );
+        assert!(matches!(
+            &session.data_loss.assessment,
+            LossAssessment::Unknown { .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(session).unwrap()["data_loss"]["dropped_notifications"]["state"],
+            "saturated"
+        );
+    }
+
+    #[test]
+    fn later_missing_or_zero_status_counters_do_not_erase_recorded_loss() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("counter-history.jsonl");
+        let mut writer = EventLogWriter::create(&path).unwrap();
+        writer.write_session_start(1).unwrap();
+        writer
+            .write_status(
+                &DetectionStatus::new("fim", "degraded", None)
+                    .unwrap()
+                    .with_queue_counts(4, 2),
+            )
+            .unwrap();
+        writer
+            .write_status(&DetectionStatus::new("fim", "monitoring", None).unwrap())
+            .unwrap();
+        writer
+            .write_status(
+                &DetectionStatus::new("fim", "monitoring", None)
+                    .unwrap()
+                    .with_queue_counts(0, 0),
+            )
+            .unwrap();
+        writer.write_session_end(2, true).unwrap();
+
+        let report = analyze_event_logs(&[path]).unwrap();
+        let loss = &report.sessions[0].data_loss;
+        assert_eq!(
+            loss.dropped_notifications,
+            Some(CounterObservation::Exact { value: 4 })
+        );
+        assert_eq!(
+            loss.dropped_paths,
+            Some(CounterObservation::Exact { value: 2 })
+        );
+        assert!(matches!(&loss.assessment, LossAssessment::Known { .. }));
+    }
+
+    #[test]
+    fn missing_fim_status_is_unknown_not_no_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("no-fim-status.jsonl");
+        let mut writer = EventLogWriter::create(&path).unwrap();
+        writer.write_session_start(1).unwrap();
+        writer.write_session_end(2, true).unwrap();
+
+        let report = analyze_event_logs(&[path]).unwrap();
+        let coverage = &report.sessions[0].coverage;
+        let fim = coverage
+            .sources()
+            .iter()
+            .find(|source| source.source() == CoverageSource::Fim)
+            .unwrap();
+        assert_eq!(fim.state(), CoverageState::Unknown);
+        assert!(matches!(
+            fim.loss_assessment(),
+            LossAssessment::Unknown { .. }
+        ));
+        assert!(matches!(
+            &report.sessions[0].data_loss.assessment,
+            LossAssessment::Unknown { .. }
+        ));
     }
 
     #[test]

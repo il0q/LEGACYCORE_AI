@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
-pub const INTELLIGENCE_ALERT_SCHEMA_VERSION: u32 = 1;
+pub const INTELLIGENCE_ALERT_SCHEMA_VERSION: u32 = 3;
 const MAX_ALERT_EVIDENCE_REFERENCES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

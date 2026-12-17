@@ -89,11 +89,13 @@ are included in status records.
 
 ## Local intelligence analysis
 
-The `intelligence` command reads existing Phase 4 schema-version-1 JSON Lines
-event logs without modifying them. It validates each record through the
-existing `EventLogReader` (schema, sequence, payload, and alert source
-references), normalizes only the recorded FIM changes, source statuses, and
-alerts, and emits a separately versioned local JSON report:
+The `intelligence` command reads Event Log schema-version-1 (Phase 4) and
+schema-version-2 JSON Lines logs without modifying them. New event logs are
+written as schema v2. Intelligence and report outputs use schema v3. It
+validates each record through the existing `EventLogReader` (schema, sequence,
+payload, and alert source references), normalizes only the recorded FIM
+changes, source statuses, and alerts, and emits a separately versioned local
+JSON report:
 
 ```powershell
 cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C:\AgentLogs\session-001.jsonl
@@ -101,16 +103,35 @@ cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C
 cargo run --manifest-path windows_agent/Cargo.toml -- intelligence --event-log C:\AgentLogs\session-001.jsonl --event-log C:\AgentLogs\session-002.jsonl
 ```
 
+Show command help with `--help` or `-h`; `intelligence --help` and
+`report --help` list their actual options and output behavior.
+
 The command accepts up to 64 logs (512 MiB combined) and writes at most 16 MiB
 of JSON. `--output` creates a new file and never overwrites an existing file.
 Malformed, unsupported-version, truncated, or out-of-sequence logs fail with
 an error. A structurally valid but incomplete session is analyzed with
 degraded coverage and an explicit limitation; it is not treated as clean.
-The report uses schema version 1 and includes per-session coverage, confidence,
+The report uses schema version 3 and includes per-session coverage, confidence,
 behavior findings, correlations, evidence-linked alerts, data-loss indicators,
 and bounded samples of legacy alert references. Session IDs are stable
 SHA-256-derived local identifiers over normalized log records; file-system
 paths are not included.
+
+Loss assessments distinguish `known` (a positive, explicitly recorded exact
+counter or an exact count of analysis events excluded), `unknown` (a saturated
+counter, incomplete or failed event log, or a degraded, unavailable, or
+unreported source), and
+`no_evidence` (no loss indicator was recorded; this is not proof that no loss
+occurred). Missing legacy counters remain absent in output; explicit zero and
+positive values are preserved. Counters are serialized as tagged `exact`
+values or `saturated` lower bounds; saturated counts are never represented as
+exact values. Since legacy v1 logs have no saturation marker, `u64::MAX` in a
+v1 counter is conservatively treated as a saturated lower bound.
+`dropped_notifications` and `dropped_paths` are queue counters and are never
+interpreted as counts of file changes lost. Phase 4 event logs remain schema
+version 1 and are read without implying they contain counters that were not
+recorded. The Intelligence report and alerts advertise schema version 3 for
+the updated loss representation.
 
 The engine is divided into normalized event/evidence models, a conservative
 correlation engine, a bounded deterministic behavior analyzer, risk and
@@ -207,7 +228,7 @@ explicit, new file path:
 cargo run --manifest-path windows_agent/Cargo.toml -- detect --watch-dir C:\Data --event-log C:\AgentLogs\session-001.jsonl
 ```
 
-The log uses schema version 1 and contains sequenced source events, alerts,
+New logs use schema version 2 and contain sequenced source events, alerts,
 source-health statuses, and a session-end marker. Alert records reference the
 corresponding source-event sequence. The log records file metadata and hashes,
 not file contents or process command lines. Process details are limited to
@@ -216,6 +237,12 @@ implicitly: the parent directory must exist and the target must not already
 exist. Each run creates a new file; logs are not appended, overwritten,
 rotated, or deleted automatically. On Unix the file is created with mode
 `0600`; on Windows it inherits the selected directory's ACL.
+
+The reader remains compatible with Phase 4 schema-version-1 logs. Schema v2
+status records attach an explicit saturation boolean to each recorded FIM
+counter; a saturated value is a lower bound, not an exact count. Schema v1
+has no saturation marker, so its `u64::MAX` counter is conservatively treated
+as saturated; other recorded values remain exact as written.
 
 The hard limit is 256 MiB per log and 1 MiB per record. If the limit is reached
 or a write fails, `detect` emits an `event_log: degraded` status to standard
@@ -234,10 +261,15 @@ cargo run --manifest-path windows_agent/Cargo.toml -- report --event-log C:\Agen
 `status` prints the last recorded agent coverage and exits nonzero for degraded
 or incomplete coverage. `report` emits a versioned JSON summary to standard
 output, or creates a new `--output` file without overwriting an existing file.
-Add `--intelligence` to `report` to produce a versioned wrapper containing the
-unchanged Phase 4 report under `report` and the separate Intelligence report
-under `intelligence`. Without the flag, the legacy report JSON shape is
-unchanged.
+Use `--help` or `-h` for general help; `report --help` and
+`intelligence --help` show command-specific options. Add `--intelligence` to
+`report` to produce a versioned wrapper containing the security summary under
+`report` and the separate Intelligence report under `intelligence`.
+The security summary, wrapper, `status` JSON, Intelligence report, and alerts
+use schema version 3 for the tagged counter representation and explicit loss
+assessments. Phase 4 event-log inputs remain schema version 1 and
+backward-readable; no legacy record is rewritten or assumed to contain
+unavailable fields.
 It accepts up to 64 logs and 512 MiB of combined input; reports include alert
 counts, severity/rule totals, component status, loss indicators, and at most
 256 alert examples / 4 MiB of sample data. `alert_samples_omitted` reports

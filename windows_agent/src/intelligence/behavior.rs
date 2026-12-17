@@ -209,7 +209,7 @@ impl BehaviorEngine {
             .find(|source| source.source() == CoverageSource::Fim);
         let fim_coverage_state = fim_source.map_or(CoverageState::Unknown, |source| source.state());
         let fim_complete = fim_source.is_some_and(|source| {
-            source.state() == CoverageState::Complete && source.events_lost() == 0
+            source.state() == CoverageState::Complete && source.loss_assessment().is_no_evidence()
         });
 
         let mut windows = BTreeMap::<u128, WindowAccumulator>::new();
@@ -719,7 +719,7 @@ fn median(values: impl Iterator<Item = u64>) -> u64 {
 mod tests {
     use super::*;
     use crate::fim::{FileEventType, FileIntegrityEvent};
-    use crate::intelligence::coverage::SourceCoverage;
+    use crate::intelligence::coverage::{LossAssessment, LossIndicator, SourceCoverage};
     use crate::intelligence::model::{EventReference, SessionId};
     use crate::ProcessInfo;
 
@@ -756,9 +756,13 @@ mod tests {
     fn full_coverage() -> CoverageAssessment {
         CoverageAssessment::new(
             CoverageState::Complete,
-            vec![
-                SourceCoverage::new(CoverageSource::Fim, CoverageState::Complete, 0, None).unwrap(),
-            ],
+            vec![SourceCoverage::new(
+                CoverageSource::Fim,
+                CoverageState::Complete,
+                LossAssessment::no_evidence(),
+                None,
+            )
+            .unwrap()],
             vec!["all configured FIM observations are available".to_owned()],
         )
         .unwrap()
@@ -1026,7 +1030,7 @@ mod tests {
             vec![SourceCoverage::new(
                 CoverageSource::ProcessActivity,
                 CoverageState::NotCollected,
-                0,
+                LossAssessment::no_evidence(),
                 Some("not collected in this phase".to_owned()),
             )
             .unwrap()],
@@ -1051,7 +1055,9 @@ mod tests {
             vec![SourceCoverage::new(
                 CoverageSource::Fim,
                 CoverageState::Degraded,
-                3,
+                LossAssessment::Known {
+                    indicators: vec![LossIndicator::DroppedNotifications { count: 3 }],
+                },
                 Some("notification loss reported".to_owned()),
             )
             .unwrap()],
@@ -1084,11 +1090,17 @@ mod tests {
         let limited_coverage = CoverageAssessment::new(
             CoverageState::Limited,
             vec![
-                SourceCoverage::new(CoverageSource::Fim, CoverageState::Complete, 0, None).unwrap(),
+                SourceCoverage::new(
+                    CoverageSource::Fim,
+                    CoverageState::Complete,
+                    LossAssessment::no_evidence(),
+                    None,
+                )
+                .unwrap(),
                 SourceCoverage::new(
                     CoverageSource::ProcessActivity,
                     CoverageState::NotCollected,
-                    0,
+                    LossAssessment::no_evidence(),
                     Some("process activity telemetry is not available in this phase".to_owned()),
                 )
                 .unwrap(),
