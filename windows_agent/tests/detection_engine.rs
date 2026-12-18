@@ -18,12 +18,121 @@ fn toml_string(value: &std::path::Path) -> String {
     toml::Value::String(value.to_string_lossy().into_owned()).to_string()
 }
 
+#[cfg(windows)]
+fn create_windows_junction(link: &std::path::Path, target: &std::path::Path) {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create test junction: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn extended_windows_path(path: &std::path::Path) -> std::path::PathBuf {
+    let path = path.to_string_lossy();
+    let lowercase = path.to_ascii_lowercase();
+    if lowercase.starts_with(r"\\?\") {
+        std::path::PathBuf::from(path.as_ref())
+    } else if let Some(path) = path.strip_prefix(r"\\") {
+        std::path::PathBuf::from(format!(r"\\?\UNC\{path}"))
+    } else {
+        std::path::PathBuf::from(format!(r"\\?\{path}"))
+    }
+}
+
 #[test]
 fn configured_extension_rule_is_low_severity_and_allowlist_is_scoped() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("watched");
     let approved = root.join("approved");
+    let approved_sibling = root.join("approved-sibling");
     fs::create_dir_all(&approved).unwrap();
+    fs::create_dir_all(&approved_sibling).unwrap();
+    let rules = write_rules(
+        temp.path(),
+        &format!(
+            r#"
+schema_version = 1
+[[rules]]
+id = "file.extension"
+version = 1
+kind = "file_extension"
+severity = "low"
+reason = "Synthetic extension review"
+event_types = ["created"]
+extensions = [".ps1"]
+[[rules]]
+id = "file.extension.audit"
+version = 1
+kind = "file_extension"
+severity = "info"
+reason = "Independent extension audit"
+event_types = ["created"]
+extensions = [".ps1"]
+[[allowlists]]
+rule_id = "file.extension"
+kind = "path_prefix"
+value = {}
+"#,
+            toml_string(&approved)
+        ),
+    );
+    let mut engine = DetectionEngine::load(Some(&rules), std::slice::from_ref(&root)).unwrap();
+
+    let allowed = FileIntegrityEvent {
+        timestamp_unix_ms: 10,
+        path: approved.join("sample.ps1").to_string_lossy().into_owned(),
+        event_type: FileEventType::Created,
+        sha256: Some("a".repeat(64)),
+    };
+    let allowed_alerts = engine
+        .match_file_event(&allowed, ScanCause::Notification)
+        .unwrap();
+    assert_eq!(allowed_alerts.len(), 1);
+    assert_eq!(allowed_alerts[0].rule_id, "file.extension.audit");
+
+    let not_allowed = FileIntegrityEvent {
+        path: approved_sibling
+            .join("sample.ps1")
+            .to_string_lossy()
+            .into_owned(),
+        ..allowed
+    };
+    let alerts = engine
+        .match_file_event(&not_allowed, ScanCause::Notification)
+        .unwrap();
+    assert_eq!(alerts.len(), 2);
+    let scoped_alert = alerts
+        .iter()
+        .find(|alert| alert.rule_id == "file.extension")
+        .unwrap();
+    assert_eq!(scoped_alert.severity, Severity::Low);
+    assert_eq!(
+        scoped_alert.evidence.file_path.as_deref(),
+        Some(not_allowed.path.as_str())
+    );
+    assert!(alerts
+        .iter()
+        .any(|alert| alert.rule_id == "file.extension.audit"));
+}
+
+#[cfg(windows)]
+#[test]
+fn path_allowlist_does_not_follow_junctions_in_normal_or_extended_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("watched");
+    let approved = root.join("approved");
+    let junction = root.join("approved-link");
+    fs::create_dir_all(&approved).unwrap();
+    create_windows_junction(&junction, &approved);
+
     let rules = write_rules(
         temp.path(),
         &format!(
@@ -46,31 +155,21 @@ value = {}
         ),
     );
     let mut engine = DetectionEngine::load(Some(&rules), std::slice::from_ref(&root)).unwrap();
+    let linked_file = junction.join("sample.ps1");
 
-    let allowed = FileIntegrityEvent {
-        timestamp_unix_ms: 10,
-        path: approved.join("sample.ps1").to_string_lossy().into_owned(),
-        event_type: FileEventType::Created,
-        sha256: Some("a".repeat(64)),
-    };
-    assert!(engine
-        .match_file_event(&allowed, ScanCause::Notification)
-        .unwrap()
-        .is_empty());
-
-    let not_allowed = FileIntegrityEvent {
-        path: root.join("other.ps1").to_string_lossy().into_owned(),
-        ..allowed
-    };
-    let alerts = engine
-        .match_file_event(&not_allowed, ScanCause::Notification)
-        .unwrap();
-    assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].severity, Severity::Low);
-    assert_eq!(
-        alerts[0].evidence.file_path.as_deref(),
-        Some(not_allowed.path.as_str())
-    );
+    for path in [linked_file.clone(), extended_windows_path(&linked_file)] {
+        let event = FileIntegrityEvent {
+            timestamp_unix_ms: 10,
+            path: path.to_string_lossy().into_owned(),
+            event_type: FileEventType::Created,
+            sha256: Some("a".repeat(64)),
+        };
+        let alerts = engine
+            .match_file_event(&event, ScanCause::Notification)
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule_id, "file.extension");
+    }
 }
 
 #[test]
@@ -137,7 +236,13 @@ fn periodic_scan_detects_persistent_changes_and_preserves_fim_json_fields() {
         json["timestamp_unix_ms"].as_u64(),
         Some(events[0].timestamp_unix_ms as u64)
     );
-    assert_eq!(json["path"], changed.to_string_lossy().as_ref());
+    assert_eq!(
+        json["path"],
+        fs::canonicalize(&changed)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
     assert_eq!(json["event_type"], "created");
     assert!(json["sha256"].as_str().is_some());
 

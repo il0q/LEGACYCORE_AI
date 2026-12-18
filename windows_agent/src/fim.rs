@@ -502,11 +502,43 @@ fn is_relevant_event(event: &Event) -> bool {
     !matches!(event.kind, EventKind::Access(_))
 }
 
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    Ok(fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
 fn scan_roots(roots: &[PathBuf]) -> Result<BTreeMap<PathBuf, String>, FimError> {
     let mut files = BTreeMap::new();
 
     for root in roots {
-        for entry in WalkDir::new(root).follow_links(false) {
+        #[cfg(windows)]
+        let mut reparse_error = None;
+        #[cfg(windows)]
+        let entries = WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                match is_reparse_point(entry.path()) {
+                    Ok(is_reparse_point) => !is_reparse_point,
+                    Err(error) => {
+                        if reparse_error.is_none() {
+                            reparse_error = Some(error);
+                        }
+                        false
+                    }
+                }
+            });
+        #[cfg(not(windows))]
+        let entries = WalkDir::new(root).follow_links(false);
+
+        for entry in entries {
             let entry = entry.map_err(|error| FimError::Walk(error.to_string()))?;
             if !entry.file_type().is_file() {
                 continue;
@@ -532,6 +564,11 @@ fn scan_roots(roots: &[PathBuf]) -> Result<BTreeMap<PathBuf, String>, FimError> 
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             }
+        }
+
+        #[cfg(windows)]
+        if let Some(error) = reparse_error {
+            return Err(error.into());
         }
     }
 
@@ -655,6 +692,44 @@ mod tests {
             .all(|path| path.starts_with(&canonical_root)));
         fs::write(outside.join("outside.txt"), b"changed").unwrap();
         assert!(monitor.scan_for_changes().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not create test junction: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn does_not_scan_files_through_windows_junctions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("inside.txt"), b"inside").unwrap();
+        fs::write(outside.join("outside.txt"), b"outside").unwrap();
+        let junction = root.join("linked");
+        create_junction(&junction, &outside);
+
+        assert!(is_reparse_point(&junction).unwrap());
+        let monitor = FileIntegrityMonitor::new(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(monitor.known_files.len(), 1);
+        assert!(monitor
+            .known_files
+            .keys()
+            .all(|path| path.ends_with("inside.txt")));
     }
 
     #[cfg(windows)]
