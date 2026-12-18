@@ -734,7 +734,7 @@ mod tests {
         let root = temp.path().join("watched");
         fs::create_dir(&root).unwrap();
         let mut watcher = FimWatcher::new(std::slice::from_ref(&root), None).unwrap();
-        fs::remove_dir(&root).unwrap();
+        watcher.monitor.roots = vec![temp.path().join("unavailable")];
         watcher.queue_health.record_drop(3);
 
         assert!(matches!(

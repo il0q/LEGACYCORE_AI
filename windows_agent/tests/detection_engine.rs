@@ -14,6 +14,10 @@ fn write_rules(dir: &std::path::Path, rules: &str) -> std::path::PathBuf {
     path
 }
 
+fn toml_string(value: &std::path::Path) -> String {
+    toml::Value::String(value.to_string_lossy().into_owned()).to_string()
+}
+
 #[test]
 fn configured_extension_rule_is_low_severity_and_allowlist_is_scoped() {
     let temp = tempfile::tempdir().unwrap();
@@ -22,7 +26,8 @@ fn configured_extension_rule_is_low_severity_and_allowlist_is_scoped() {
     fs::create_dir_all(&approved).unwrap();
     let rules = write_rules(
         temp.path(),
-        &r#"
+        &format!(
+            r#"
 schema_version = 1
 [[rules]]
 id = "file.extension"
@@ -35,9 +40,10 @@ extensions = [".ps1"]
 [[allowlists]]
 rule_id = "file.extension"
 kind = "path_prefix"
-value = "PLACEHOLDER"
-"#
-        .replace("PLACEHOLDER", &approved.to_string_lossy()),
+value = {}
+"#,
+            toml_string(&approved)
+        ),
     );
     let mut engine = DetectionEngine::load(Some(&rules), std::slice::from_ref(&root)).unwrap();
 
@@ -89,9 +95,9 @@ event_types = ["created"]
 [[allowlists]]
 rule_id = "file.event"
 kind = "path_prefix"
-value = "{}"
+value = {}
 "#,
-            outside.display()
+            toml_string(&outside)
         ),
     );
     assert!(DetectionEngine::load(Some(&rules), std::slice::from_ref(&root)).is_err());
