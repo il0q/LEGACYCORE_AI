@@ -345,18 +345,132 @@ impl DetectionEngine {
 fn path_matches_prefix(path: &Path, prefix: &Path) -> bool {
     #[cfg(windows)]
     {
-        let normalize = |value: &Path| value.to_string_lossy().replace('\\', "/").to_lowercase();
-        let path = normalize(path);
-        let prefix = normalize(prefix).trim_end_matches('/').to_owned();
-        path == prefix
-            || path
-                .strip_prefix(&prefix)
-                .is_some_and(|suffix| suffix.starts_with('/'))
+        let Some(path) = canonicalize_path_for_comparison(path) else {
+            return false;
+        };
+        let Some(prefix) = canonicalize_path_for_comparison(prefix) else {
+            return false;
+        };
+        windows_canonical_path_matches_prefix(&path, &prefix)
     }
     #[cfg(not(windows))]
     {
         path.starts_with(prefix)
     }
+}
+
+#[cfg(windows)]
+fn canonicalize_path_for_comparison(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || has_symlink_component(path) {
+        return None;
+    }
+
+    let path = normalize_windows_path_for_canonicalization(path)?;
+    match fs::canonicalize(&path) {
+        Ok(canonical) => Some(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent()?;
+            let file_name = path.file_name()?;
+            Some(canonicalize_path_for_comparison(parent)?.join(file_name))
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path_for_canonicalization(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    let value = path.to_str()?.replace('/', "\\");
+    let lowercase = value.to_ascii_lowercase();
+    let ordinary = if lowercase.starts_with(r"\\?\unc\") {
+        format!(r"\\{}", &value[8..])
+    } else if lowercase.starts_with(r"\\?\") {
+        let path = &value[4..];
+        if path.as_bytes().get(1) != Some(&b':') || path.as_bytes().get(2) != Some(&b'\\') {
+            return None;
+        }
+        path.to_owned()
+    } else {
+        value
+    };
+
+    let path = Path::new(&ordinary);
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => {}
+        _ => return None,
+    }
+
+    let mut normalized = PathBuf::new();
+    let mut depth = 0;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => {
+                normalized.pop();
+                depth -= 1;
+            }
+            Component::ParentDir => {}
+            Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+                depth += 1;
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    Some(normalized)
+}
+
+#[cfg(windows)]
+fn windows_canonical_path_matches_prefix(path: &Path, prefix: &Path) -> bool {
+    let normalize = |value: &Path| {
+        let path = value.to_string_lossy().replace('\\', "/").to_lowercase();
+        if let Some(unc_path) = path.strip_prefix("//?/unc/") {
+            format!("//{unc_path}")
+        } else if let Some(path) = path.strip_prefix("//?/") {
+            path.to_owned()
+        } else {
+            path
+        }
+    };
+    let path = normalize(path);
+    let prefix = normalize(prefix).trim_end_matches('/').to_owned();
+    path == prefix
+        || path
+            .strip_prefix(&prefix)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+#[cfg(windows)]
+fn has_symlink_component(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let mut current = Some(path);
+    while let Some(path) = current {
+        match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+            {
+                return true;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+        current = path.parent();
+    }
+    false
 }
 
 #[derive(Debug, Default)]
@@ -743,6 +857,86 @@ event_types = ["created", "modified"]
 sha256 = ["2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]
 "#
         .to_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_prefix_allowlist_matches_canonical_and_short_paths_without_matching_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("watched");
+        let approved = root.join("approved");
+        let sibling = root.join("approved-sibling");
+        let outside_root = temp.path().join("outside-root");
+        fs::create_dir_all(&approved).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&outside_root).unwrap();
+
+        let canonical_approved = fs::canonicalize(&approved).unwrap();
+        assert!(path_matches_prefix(
+            &approved.join("missing.ps1"),
+            &canonical_approved
+        ));
+        assert!(path_matches_prefix(
+            &canonical_approved.join("missing.ps1"),
+            &canonical_approved
+        ));
+        let extended_missing = extended_windows_path(&approved.join("missing.ps1"));
+        assert!(path_matches_prefix(&extended_missing, &canonical_approved));
+        assert!(path_matches_prefix(
+            &approved.join("missing").join("deeper").join("file.ps1"),
+            &canonical_approved
+        ));
+        assert!(!path_matches_prefix(
+            &sibling.join("missing.ps1"),
+            &canonical_approved
+        ));
+        assert!(!path_matches_prefix(
+            &extended_windows_path(
+                &approved
+                    .join("..")
+                    .join("..")
+                    .join("outside-root")
+                    .join("file.ps1")
+            ),
+            &canonical_approved
+        ));
+    }
+
+    #[cfg(windows)]
+    fn extended_windows_path(path: &Path) -> PathBuf {
+        let path = path.to_string_lossy();
+        let lowercase = path.to_ascii_lowercase();
+        if lowercase.starts_with(r"\\?\") {
+            PathBuf::from(path.as_ref())
+        } else if let Some(path) = path.strip_prefix(r"\\") {
+            PathBuf::from(format!(r"\\?\UNC\{path}"))
+        } else {
+            PathBuf::from(format!(r"\\?\{path}"))
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_extended_drive_and_unc_paths_without_widening_prefixes() {
+        let extended_drive = Path::new(r"\\?\C:\watch\approved\..\outside\file.ps1");
+        assert_eq!(
+            normalize_windows_path_for_canonicalization(extended_drive).unwrap(),
+            PathBuf::from(r"C:\watch\outside\file.ps1")
+        );
+
+        let extended_unc = Path::new(r"\\?\UNC\server\share\watch\approved\..\outside\file.ps1");
+        assert_eq!(
+            normalize_windows_path_for_canonicalization(extended_unc).unwrap(),
+            PathBuf::from(r"\\server\share\watch\outside\file.ps1")
+        );
+        assert!(windows_canonical_path_matches_prefix(
+            Path::new(r"\\?\UNC\server\share\watch\approved\file.ps1"),
+            Path::new(r"\\server\share\watch\approved")
+        ));
+        assert!(!windows_canonical_path_matches_prefix(
+            Path::new(r"\\?\UNC\server\share\watch\approved-sibling\file.ps1"),
+            Path::new(r"\\server\share\watch\approved")
+        ));
     }
 
     #[test]
