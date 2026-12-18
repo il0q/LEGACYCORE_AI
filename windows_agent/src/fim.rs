@@ -612,7 +612,8 @@ mod tests {
             Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
         );
         assert!(events[0].timestamp_unix_ms > 0);
-        assert_eq!(events[0].path, created.to_str().unwrap());
+        let canonical_created = fs::canonicalize(&created).unwrap();
+        assert_eq!(events[0].path, canonical_created.to_str().unwrap());
         let json = serde_json::to_value(&events[0]).unwrap();
         assert_eq!(json["event_type"], "created");
         assert_eq!(json["sha256"], events[0].sha256.as_deref().unwrap());
@@ -647,12 +648,33 @@ mod tests {
 
         let mut monitor = FileIntegrityMonitor::new(std::slice::from_ref(&root)).unwrap();
         assert_eq!(monitor.known_files.len(), 1);
+        let canonical_root = fs::canonicalize(&root).unwrap();
         assert!(monitor
             .known_files
             .keys()
-            .all(|path| path.starts_with(&root)));
+            .all(|path| path.starts_with(&canonical_root)));
         fs::write(outside.join("outside.txt"), b"changed").unwrap();
         assert!(monitor.scan_for_changes().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalizes_regular_and_extended_windows_root_paths_consistently() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("watched");
+        let sibling = temp.path().join("watched-outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(root.join("inside.txt"), b"inside").unwrap();
+        fs::write(sibling.join("outside.txt"), b"outside").unwrap();
+
+        let extended_root = fs::canonicalize(&root).unwrap();
+        let roots = canonicalize_roots(&[root, extended_root.clone()]).unwrap();
+        assert_eq!(roots, vec![extended_root.clone()]);
+
+        let files = scan_roots(&roots).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.keys().all(|path| path.starts_with(&extended_root)));
     }
 
     #[test]
