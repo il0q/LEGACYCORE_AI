@@ -479,12 +479,12 @@ fn canonicalize_roots(watch_dirs: &[PathBuf]) -> Result<Vec<PathBuf>, FimError> 
 
     let mut roots = BTreeSet::new();
     for path in watch_dirs {
-        let canonical =
+        let resolved =
             fs::canonicalize(path).map_err(|source| FimError::InvalidWatchDirectory {
                 path: path.clone(),
                 source,
             })?;
-        if !canonical.is_dir() {
+        if !resolved.is_dir() {
             return Err(FimError::InvalidWatchDirectory {
                 path: path.clone(),
                 source: io::Error::new(
@@ -493,7 +493,12 @@ fn canonicalize_roots(watch_dirs: &[PathBuf]) -> Result<Vec<PathBuf>, FimError> 
                 ),
             });
         }
-        roots.insert(canonical);
+        let absolute =
+            std::path::absolute(path).map_err(|source| FimError::InvalidWatchDirectory {
+                path: path.clone(),
+                source,
+            })?;
+        roots.insert(absolute);
     }
     Ok(roots.into_iter().collect())
 }
@@ -513,21 +518,13 @@ fn scan_roots(roots: &[PathBuf]) -> Result<BTreeMap<PathBuf, String>, FimError> 
             }
 
             let path = entry.path();
-            let canonical = match fs::canonicalize(path) {
-                Ok(path) => path,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !roots
-                .iter()
-                .any(|configured| canonical.starts_with(configured))
-            {
+            if !roots.iter().any(|configured| path.starts_with(configured)) {
                 continue;
             }
 
-            match sha256_file(&canonical) {
+            match sha256_file(path) {
                 Ok(hash) => {
-                    files.insert(canonical, hash);
+                    files.insert(path.to_path_buf(), hash);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
